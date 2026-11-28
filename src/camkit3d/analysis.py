@@ -1,45 +1,50 @@
 """3D pose analysis, visualisation, and animation for CamKit3D.
 
 A combined toolkit for inspecting reconstructed 3D pose data: checking
-reconstruction quality, aligning takes into a standard anatomical frame, and
-rendering static plots and animations.
+reconstruction quality, aligning takes into a standard anatomical frame,
+filling short gaps, and rendering static plots and animations.
 
 What's in here:
 
 Setup:
   set_skeleton                  Set the module-wide default skeleton topology.
 
-Quality and orientation:
+Quality check:
   plot_reprojection_errors      Reprojection-error timeseries plus histogram.
-  detect_person_orientation     Auto-detect the up, forward, and right axes
-                                from the pose itself.
-  get_optimal_camera_angles     Recommend viewing angles for each named view.
-  visualize_orientation         Two-panel plot to sanity-check the detected
+  get_optimal_camera_angles     Recommend viewing angles (elevation, azimuth,
+                                roll) for each named view, for any body
                                 orientation.
 
 Alignment:
+  detect_person_orientation     Auto-detect the up, forward, and right axes
+                                from the pose itself.
   align_pose_to_standard_frame  Rotate the data into the anatomical frame so
                                 downstream views are consistent.
+
+Interpolation:
   interpolate_nans              Fill short NaN gaps (pchip, linear, or savgol)
                                 while leaving long dropouts untouched.
 
-Static plots:
+Plotting:
+  visualize_orientation         Two-panel plot to sanity-check the detected
+                                orientation.
   plot_aligned_skeleton         Inline static 3D skeleton view (Agg, no Qt).
-
-Animation:
   animate_3d_pose               Single-view animation with export options.
   animate_3d_pose_multiangle    2x2 front/right/top/left animation.
   interactive_pose_viewer       Interactive viewer with play/pause and
                                 timeline scrubbing.
 
-Private helpers (skeleton resolution, axis and floor drawing, bounds) are
-prefixed with an underscore.
+Private helpers (skeleton resolution, warning scoping, view maths, axis and
+floor drawing, bounds) are prefixed with an underscore and live in the
+section they serve.
 
 Author: Dr. Robert Seymour, OHBA, University of Oxford
 License: GNU General Public License v3, 2026
 """
 
+import contextlib
 import math
+import warnings
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")  # non-interactive backend - safe for scripts & notebooks
@@ -60,12 +65,10 @@ except ImportError:
             def __enter__(self): return self
             def __exit__(self, *a): pass
         return _Dummy()
-import warnings
-warnings.filterwarnings("ignore")
 
 
 # ============================================================================
-# Skeleton topology (loaded from the skeleton descriptor)
+# SETUP
 # ============================================================================
 #
 # The default skeleton is MediaPipe Pose. To analyse data from a different
@@ -100,6 +103,626 @@ def _resolve(skeleton):
     if isinstance(skeleton, PoseDefinition):
         return skeleton
     return skeletons.load(skeleton)
+
+
+@contextlib.contextmanager
+def _quiet_nan_warnings():
+    """Silence numpy's all-NaN / empty-slice RuntimeWarnings, locally.
+
+    NaN-heavy pose data triggers these constantly and they are expected.
+    Scoping the filter here (rather than a module-level
+    warnings.filterwarnings("ignore")) keeps the caller's own warnings intact.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        yield
+
+
+# ============================================================================
+# QUALITY CHECK
+# ============================================================================
+
+def plot_reprojection_errors(
+    reprojection_errors,
+    mean_reprojection_error=None,
+    median_reprojection_error=None,
+    good_reconstruction_threshold=None,
+    output_path=None,
+    figsize=(14, 8),
+):
+    """
+    Plot reprojection errors over time (top) and as a histogram (bottom).
+
+    Parameters
+    ----------
+    reprojection_errors : np.ndarray
+        Shape (n_frames, n_keypoints, n_cameras) or (n_frames, n_keypoints).
+    mean_reprojection_error : float, optional
+        Overall mean (auto-computed if None).
+    median_reprojection_error : float, optional
+        Overall median (auto-computed if None).
+    good_reconstruction_threshold : float, optional
+        Threshold line in pixels (default 5.0).
+    output_path : str or Path, optional
+        Save figure here.
+    figsize : tuple
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+    """
+    errors = np.asarray(reprojection_errors, dtype=float)
+    axes_to_mean = tuple(range(1, errors.ndim))
+    with _quiet_nan_warnings():  # frames with no valid views -> NaN, expected
+        mean_errors_per_frame = np.nanmean(errors, axis=axes_to_mean)
+
+    flat_valid = errors[~np.isnan(errors)].ravel()
+    if mean_reprojection_error is None:
+        mean_reprojection_error = float(np.mean(flat_valid))
+    if median_reprojection_error is None:
+        median_reprojection_error = float(np.median(flat_valid))
+    if good_reconstruction_threshold is None:
+        good_reconstruction_threshold = 5.0
+
+    fig, axes = plt.subplots(2, 1, figsize=figsize)
+
+    # --- timeseries ---
+    axes[0].plot(mean_errors_per_frame, linewidth=1, alpha=0.7, color="steelblue")
+    axes[0].axhline(mean_reprojection_error, color="red", linestyle="--", linewidth=2,
+                     label=f"Overall Mean: {mean_reprojection_error:.2f}px")
+    axes[0].axhline(good_reconstruction_threshold, color="green", linestyle="--", linewidth=2,
+                     label=f"Good Threshold: {good_reconstruction_threshold:.2f}px")
+    axes[0].set_ylim([0, min(100, np.nanmax(mean_errors_per_frame) * 1.2)])
+    axes[0].set_xlabel("Frame Number", fontsize=12)
+    axes[0].set_ylabel("Mean Reprojection Error (pixels)", fontsize=12)
+    axes[0].set_title("Reprojection Error Over Time", fontsize=14, fontweight="bold")
+    axes[0].legend(fontsize=10)
+    axes[0].grid(True, alpha=0.3)
+
+    # --- histogram ---
+    axes[1].hist(flat_valid, bins=50, alpha=0.7, edgecolor="black", color="steelblue")
+    axes[1].axvline(mean_reprojection_error, color="red", linestyle="--", linewidth=2,
+                     label=f"Mean: {mean_reprojection_error:.2f}px")
+    axes[1].axvline(median_reprojection_error, color="blue", linestyle="--", linewidth=2,
+                     label=f"Median: {median_reprojection_error:.2f}px")
+    axes[1].set_xlabel("Reprojection Error (pixels)", fontsize=12)
+    axes[1].set_ylabel("Count", fontsize=12)
+    axes[1].set_title("Reprojection Error Distribution", fontsize=14, fontweight="bold")
+    axes[1].legend(fontsize=10)
+    axes[1].grid(True, alpha=0.3)
+
+    plt.tight_layout()
+    if output_path is not None:
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(output_path, dpi=150, bbox_inches="tight")
+        print(f"✓ Reprojection error plot saved to: {output_path}")
+    return fig
+
+
+def _view_angles(view_dir, screen_up):
+    """Matplotlib (elev, azim, roll) for a camera placed along `view_dir`.
+
+    `view_dir` points from the person toward the camera; `screen_up` is the
+    world direction that should appear vertical on screen. Works for any
+    orientation, so raw (un-aligned) data whose up-axis is not +Z still gets
+    an upright front view. Requires matplotlib >= 3.6 for `roll`.
+    """
+    d = np.asarray(view_dir, dtype=float)
+    d /= np.linalg.norm(d)
+    elev = np.degrees(np.arcsin(np.clip(d[2], -1.0, 1.0)))
+    azim = np.degrees(np.arctan2(d[1], d[0]))
+
+    # What matplotlib shows as "up" at roll=0: world +Z projected onto the
+    # image plane (or, when looking straight along Z, the -azimuth direction).
+    if abs(d[2]) > 0.999:
+        a = np.radians(azim)
+        up0 = -np.sign(d[2]) * np.array([np.cos(a), np.sin(a), 0.0])
+    else:
+        up0 = np.array([0.0, 0.0, 1.0]) - d * d[2]
+        up0 /= np.linalg.norm(up0)
+
+    # Signed angle (about the view axis) from that default up to the wanted up
+    u = np.asarray(screen_up, dtype=float)
+    u = u - d * (u @ d)
+    u /= np.linalg.norm(u)
+    roll = np.degrees(np.arctan2(np.cross(up0, u) @ d, up0 @ u))
+    return float(elev), float(azim), float(-roll)  # matplotlib roll is clockwise-positive
+
+
+def get_optimal_camera_angles(orientation_info):
+    """
+    Get optimal camera angles based on detected orientation.
+
+    Each view places the camera on the named side of the person, with the
+    person's up-axis vertical on screen (for "top", their forward direction
+    points up the screen). This holds for any orientation, including raw
+    CamKit3D world coordinates where up is not +Z.
+
+    Parameters
+    ----------
+    orientation_info : dict
+        Output of detect_person_orientation().
+
+    Returns
+    -------
+    dict of views ("front", "back", "left_side", "right_side", "top",
+    "diagonal"), each with elevation, azimuth, roll, description. Use as
+    ax.view_init(elev=v["elevation"], azim=v["azimuth"], roll=v["roll"]).
+    """
+    fwd = np.asarray(orientation_info["forward_vector"], dtype=float)
+    up = np.asarray(orientation_info["up_vector"], dtype=float)
+    right = np.asarray(orientation_info["right_vector"], dtype=float)
+
+    # Diagonal: 45 deg between front and right, 30 deg above the shoulders
+    diag = (np.cos(np.radians(30)) * (fwd + right) / np.sqrt(2)
+            + np.sin(np.radians(30)) * up)
+
+    # (camera direction, screen-up direction, description) for each view
+    views = {
+        "front": (fwd, up, "Looking at person from front"),
+        "back": (-fwd, up, "Looking at person from back"),
+        "left_side": (-right, up, "Looking at person from their left side"),
+        "right_side": (right, up, "Looking at person from their right side"),
+        "top": (up, fwd, "Looking down at person from above (forward = screen up)"),
+        "diagonal": (diag, up, "Diagonal view from front-right, 30 deg above"),
+    }
+
+    out = {}
+    for name, (view_dir, screen_up, desc) in views.items():
+        elev, azim, roll = _view_angles(view_dir, screen_up)
+        out[name] = {"elevation": elev, "azimuth": azim, "roll": roll,
+                     "description": desc}
+    return out
+
+
+# ============================================================================
+# ALIGNMENT
+# ============================================================================
+
+def detect_person_orientation(points_3d, frame_range=None, skeleton=None,
+                              min_valid_frames=10):
+    """
+    Detect which way is "up" and which direction the person is facing.
+
+    Up is the hips -> shoulders (trunk) axis, so for a leaning or seated
+    person it follows the trunk rather than gravity.
+
+    Parameters
+    ----------
+    points_3d : np.ndarray - (n_frames, n_keypoints, 3)
+    frame_range : tuple, optional - (start, end) slice. Default: middle half.
+    skeleton : str or PoseDefinition, optional
+        Skeleton providing the anatomy anchors (nose, shoulders, hips,
+        ankles). Defaults to the module skeleton. Raises if the skeleton
+        lacks the required anchors.
+    min_valid_frames : int
+        Minimum number of sampled frames with both hips + both shoulders
+        (for up) and nose + both shoulders (for forward). Raises ValueError
+        below this rather than silently falling back to a default axis.
+
+    Returns
+    -------
+    dict with keys: up_vector, forward_vector, right_vector,
+         rotation_matrix, ground_plane_z, up_axis, forward_axis,
+         n_frames_used
+
+    `rotation_matrix` has the body axes as columns (body -> world); the
+    matrix returned by align_pose_to_standard_frame is its transpose.
+    `ground_plane_z` is NaN when no ankle data is available (e.g. seated).
+    """
+    skel = _resolve(skeleton)
+    required = ("nose", "left_shoulder", "right_shoulder",
+                "left_hip", "right_hip", "left_ankle", "right_ankle")
+    if not skel.has_anchors(*required):
+        missing = [r for r in required if r not in skel.anatomy]
+        raise KeyError(
+            f"detect_person_orientation requires anatomy anchors {missing} "
+            f"which skeleton '{skel.skeleton_id}' does not define."
+        )
+    NOSE = skel.anchor("nose")
+    L_SH, R_SH = skel.anchor("left_shoulder"), skel.anchor("right_shoulder")
+    L_HIP, R_HIP = skel.anchor("left_hip"), skel.anchor("right_hip")
+    L_ANK, R_ANK = skel.anchor("left_ankle"), skel.anchor("right_ankle")
+
+    if frame_range is None:
+        n = points_3d.shape[0]
+        start, end = n // 4, 3 * n // 4
+    else:
+        start, end = frame_range
+    sample = points_3d[start:end]
+
+    print("\n" + "=" * 70)
+    print("DETECTING PERSON ORIENTATION")
+    print("=" * 70)
+
+    # --- UP (hips -> shoulders) ---
+    up_vecs = []
+    for f in sample:
+        pts = [f[L_HIP], f[R_HIP], f[L_SH], f[R_SH]]
+        if any(np.any(np.isnan(p)) for p in pts):
+            continue
+        mid_hip = (f[L_HIP] + f[R_HIP]) / 2
+        mid_sh = (f[L_SH] + f[R_SH]) / 2
+        v = mid_sh - mid_hip
+        n_ = np.linalg.norm(v)
+        if n_ > 0:
+            up_vecs.append(v / n_)
+
+    # Too few usable frames: fail loudly. A default axis here would silently
+    # produce a nonsense alignment for every downstream view.
+    if len(up_vecs) < min_valid_frames:
+        raise ValueError(
+            f"Only {len(up_vecs)} of {len(sample)} sampled frames "
+            f"({start}-{end}) have both hips and both shoulders "
+            f"(need {min_valid_frames}). Try frame_range=(0, n_frames), "
+            f"run interpolate_nans first, loosen the reprojection NaN filter, "
+            f"or pass an orientation dict explicitly."
+        )
+    up_vector = np.mean(up_vecs, axis=0)
+    up_vector /= np.linalg.norm(up_vector)
+    print(f"\n✓ UP direction detected: [{up_vector[0]:.3f}, {up_vector[1]:.3f}, {up_vector[2]:.3f}]"
+          f"  ({len(up_vecs)} frames)")
+    print(f"  Dominant axis: {'X' if abs(up_vector[0]) > 0.7 else 'Y' if abs(up_vector[1]) > 0.7 else 'Z'}")
+
+    # --- FORWARD (cross of shoulder line x up, toward nose) ---
+    fwd_vecs = []
+    for f in sample:
+        pts = [f[L_SH], f[R_SH], f[NOSE]]
+        if any(np.any(np.isnan(p)) for p in pts):
+            continue
+        sh_vec = f[L_SH] - f[R_SH]
+        mid_sh = (f[L_SH] + f[R_SH]) / 2
+        nose_dir = f[NOSE] - mid_sh
+        fwd = np.cross(sh_vec, up_vector)
+        if np.dot(fwd, nose_dir) < 0:
+            fwd = -fwd
+        n_ = np.linalg.norm(fwd)
+        if n_ > 0:
+            fwd_vecs.append(fwd / n_)
+
+    if len(fwd_vecs) < min_valid_frames:
+        raise ValueError(
+            f"Only {len(fwd_vecs)} of {len(sample)} sampled frames have the nose "
+            f"and both shoulders (need {min_valid_frames}); cannot detect forward."
+        )
+    forward_vector = np.mean(fwd_vecs, axis=0)
+    forward_vector /= np.linalg.norm(forward_vector)
+    print(f"✓ FORWARD direction detected: [{forward_vector[0]:.3f}, {forward_vector[1]:.3f}, {forward_vector[2]:.3f}]"
+          f"  ({len(fwd_vecs)} frames)")
+
+    # --- RIGHT ---
+    right_vector = np.cross(forward_vector, up_vector)
+    right_vector /= np.linalg.norm(right_vector)
+    print(f"✓ RIGHT direction detected: [{right_vector[0]:.3f}, {right_vector[1]:.3f}, {right_vector[2]:.3f}]")
+
+    # --- Ground plane ---
+    ankle_h = []
+    for f in sample:
+        for idx in [L_ANK, R_ANK]:
+            if not np.any(np.isnan(f[idx])):
+                ankle_h.append(np.dot(f[idx], up_vector))
+    if ankle_h:
+        ground_z = float(np.percentile(ankle_h, 5))
+        print(f"✓ Ground plane detected at: {ground_z:.2f} mm along up-axis")
+    else:
+        ground_z = float("nan")
+        print("⚠ No ankle data (e.g. seated / legs out of view): ground plane unknown (NaN)")
+
+    rotation_matrix = np.column_stack([right_vector, forward_vector, up_vector])
+    print(f"\n✓ Orientation detection complete!")
+
+    return {
+        "up_vector": up_vector,
+        "forward_vector": forward_vector,
+        "right_vector": right_vector,
+        "rotation_matrix": rotation_matrix,
+        "ground_plane_z": ground_z,
+        "up_axis": int(np.argmax(np.abs(up_vector))),
+        "forward_axis": int(np.argmax(np.abs(forward_vector))),
+        "n_frames_used": len(up_vecs),
+    }
+
+
+def align_pose_to_standard_frame(points_3d, orientation=None):
+    """
+    Rotate 3D pose data into the standard anatomical frame:
+        X = medial-lateral (right +),  Y = anterior-posterior (forward +),
+        Z = superior-inferior (up +)
+
+    Rotation only: the origin is unchanged, so after alignment the aligned
+    Z of the ankles equals orientation["ground_plane_z"].
+
+    Parameters
+    ----------
+    points_3d : np.ndarray - (n_frames, n_keypoints, 3) or (n_keypoints, 3)
+    orientation : dict, optional - from detect_person_orientation(); auto-detected if None.
+
+    Returns
+    -------
+    rotated : np.ndarray, rotation_matrix : (3,3), orientation : dict
+        rotation_matrix has the body axes as rows (world -> body), i.e. the
+        transpose of orientation["rotation_matrix"].
+    """
+    if orientation is None:
+        if points_3d.ndim == 3:
+            orientation = detect_person_orientation(points_3d)
+        else:
+            raise ValueError("Cannot auto-detect orientation from a single frame. Supply orientation dict.")
+
+    R = np.array([
+        orientation["right_vector"],
+        orientation["forward_vector"],
+        orientation["up_vector"],
+    ])
+
+    if points_3d.ndim == 3:
+        nan_mask = np.any(np.isnan(points_3d), axis=-1)
+        rotated = np.einsum("ij,nkj->nki", R, points_3d)
+        rotated[nan_mask] = np.nan
+    else:
+        nan_mask = np.any(np.isnan(points_3d), axis=-1)
+        rotated = (R @ points_3d.T).T
+        rotated[nan_mask] = np.nan
+
+    up_new = R @ orientation["up_vector"]
+    fwd_new = R @ orientation["forward_vector"]
+    right_new = R @ orientation["right_vector"]
+    print(f"Alignment check  UP->{np.round(up_new, 2)}  FWD->{np.round(fwd_new, 2)}  RIGHT->{np.round(right_new, 2)}")
+
+    return rotated, R, orientation
+
+
+# ============================================================================
+# INTERPOLATION
+# ============================================================================
+
+def interpolate_nans(
+    points_3d,
+    method="pchip",
+    max_gap_seconds=1.0,
+    fps=30,
+    savgol_window=7,
+    savgol_polyorder=3,
+    savgol_smooth_margin=False,
+    verbose=True,
+):
+    """
+    Interpolate short NaN gaps in 3D pose data, leaving long gaps untouched.
+
+    Each keypoint is treated as one 3D trajectory: a frame where any of its
+    x/y/z is NaN counts as missing for that keypoint, and x, y, z are then
+    interpolated independently over the same gaps. Only *bounded* gaps
+    (valid data on both sides) up to `max_gap_seconds` are filled. Leading /
+    trailing NaN runs and gaps longer than the threshold are left as NaN.
+    Original (non-NaN) samples are never changed, unless
+    savgol_smooth_margin=True.
+
+    Methods
+    -------
+    "pchip"   : Piecewise Cubic Hermite Interpolating Polynomial.
+               Smooth C1 curve that passes through every data point and
+               **never overshoots** between them.  Best default for mocap:
+               preserves velocity continuity without the ringing artefacts
+               of cubic spline.
+
+    "linear"  : Straight-line interpolation between gap boundaries.
+               Fastest, zero-parameter, and completely safe from overshoot.
+               Fine for 1-3 frame micro-gaps but produces visible kinks at
+               boundary frames for anything longer.
+
+    "savgol"  : Linear interpolation followed by a Savitzky-Golay smoothing
+               pass. The SG filter fits a local polynomial (least-squares)
+               over the filled region ± a margin of real data, which softens
+               the sharp transitions that linear interp creates; only the
+               filled samples are written back, the real data in the margin
+               is used as context but not modified. Useful when the data
+               around the gap is noisy.  Tune with `savgol_window` (must be
+               odd, default 7) and `savgol_polyorder` (default 3).
+               With savgol_smooth_margin=True the margin is smoothed too
+               (the original behaviour): this also changes real samples
+               next to each gap, counted in report["real_samples_smoothed"].
+
+    Parameters
+    ----------
+    points_3d : np.ndarray
+        Shape (n_frames, n_keypoints, 3).  Modified in-place is *not* done;
+        a copy is returned.
+    method : str
+        "pchip", "linear", or "savgol".
+    max_gap_seconds : float
+        Gaps longer than this (in seconds) are skipped. Default 1.0 s.
+    fps : int
+        Frame rate, used to convert max_gap_seconds to frames.
+    savgol_window : int
+        Window length for SG filter (odd integer, only used when method="savgol").
+    savgol_polyorder : int
+        Polynomial order for SG filter (only used when method="savgol").
+    savgol_smooth_margin : bool
+        method="savgol" only. False (default): write back filled samples
+        only. True: also overwrite the real samples within savgol_window
+        frames of each filled gap with their smoothed values. This can hide
+        glitches beside a gap, but only there - for whole-trajectory
+        smoothing use a dedicated filter instead.
+    verbose : bool
+        Print a summary report.
+
+    Returns
+    -------
+    filled : np.ndarray
+        Same shape as input, with eligible gaps interpolated.
+    report : dict
+        Keys: total_values, nan_before, nan_filled, nan_after,
+              gaps_found, gaps_filled, gaps_skipped_long, gaps_skipped_boundary,
+              real_samples_smoothed (values; 0 unless savgol_smooth_margin).
+        Gap counts are per keypoint (one 3D gap = one gap, not three).
+    """
+    from scipy.interpolate import PchipInterpolator
+    from scipy.signal import savgol_filter
+
+    method = method.lower().strip()
+    if method not in ("pchip", "linear", "savgol"):
+        raise ValueError(f"method must be 'pchip', 'linear', or 'savgol', got '{method}'")
+
+    data = np.array(points_3d, dtype=np.float64)  # copy
+    if data.ndim != 3 or data.shape[2] != 3:
+        raise ValueError(f"Expected (n_frames, n_keypoints, 3), got {data.shape}")
+
+    n_frames, n_kp, _ = data.shape
+    max_gap_frames = int(max_gap_seconds * fps)
+    frames = np.arange(n_frames)
+
+    # Counters
+    total_values = data.size
+    nan_before = int(np.isnan(data).sum())
+    gaps_found = 0
+    gaps_filled = 0
+    gaps_skipped_long = 0
+    gaps_skipped_boundary = 0
+    real_samples_smoothed = 0
+
+    # Process each keypoint as one 3D trajectory
+    for kp in range(n_kp):
+        is_nan = np.isnan(data[:, kp, :]).any(axis=1)
+
+        if not is_nan.any():
+            continue
+        if is_nan.all():
+            # Entirely NaN: nothing to interpolate
+            gaps_found += 1
+            gaps_skipped_boundary += 1
+            continue
+
+        # A partially-NaN point is treated as fully missing, so the three
+        # coordinates always share one set of gaps.
+        data[is_nan, kp, :] = np.nan
+
+        # --- Find NaN runs (vectorised: +1 marks a run start, -1 its end) ---
+        edges = np.diff(np.concatenate([[0], is_nan.astype(np.int8), [0]]))
+        gap_starts = np.where(edges == 1)[0]
+        gap_ends = np.where(edges == -1)[0]  # exclusive
+
+        # Classify each gap
+        fill_mask = np.zeros(n_frames, dtype=bool)
+        filled_gaps = []
+        for gs, ge in zip(gap_starts, gap_ends):
+            gaps_found += 1
+
+            if gs == 0 or ge == n_frames:
+                # Leading / trailing gap: no boundary on one side
+                gaps_skipped_boundary += 1
+                continue
+
+            if ge - gs > max_gap_frames:
+                gaps_skipped_long += 1
+                continue
+
+            # Mark for filling
+            fill_mask[gs:ge] = True
+            filled_gaps.append((gs, ge))
+            gaps_filled += 1
+
+        if not fill_mask.any():
+            continue
+
+        # --- Interpolate each coordinate over the same gaps ---
+        valid = ~is_nan  # original valid points (not yet filled)
+
+        for coord in range(3):
+            signal = data[:, kp, coord]  # view: edits write through to data
+
+            if method == "linear":
+                signal[fill_mask] = np.interp(frames[fill_mask], frames[valid], signal[valid])
+
+            elif method == "pchip":
+                pchip = PchipInterpolator(frames[valid], signal[valid])
+                signal[fill_mask] = pchip(frames[fill_mask])
+
+            elif method == "savgol":
+                # Step 1: linear fill
+                signal[fill_mask] = np.interp(frames[fill_mask], frames[valid], signal[valid])
+
+                # Step 2: SG smooth over filled regions + margin of real data
+                margin = savgol_window  # frames of context either side
+                smooth_mask = np.zeros(n_frames, dtype=bool)
+                for gs, ge in filled_gaps:
+                    smooth_mask[max(0, gs - margin):min(n_frames, ge + margin)] = True
+                # Only smooth where we have continuous data (no remaining NaN)
+                smooth_mask &= ~np.isnan(signal)
+                smooth_indices = np.where(smooth_mask)[0]
+                # Find contiguous runs to filter independently
+                breaks = np.where(np.diff(smooth_indices) > 1)[0] + 1
+                for run in np.split(smooth_indices, breaks):
+                    if len(run) < savgol_window:
+                        continue
+                    win = savgol_window if savgol_window % 2 else savgol_window - 1
+                    if win < savgol_polyorder + 2:
+                        continue
+                    smoothed = savgol_filter(signal[run], win, savgol_polyorder)
+                    in_gap = fill_mask[run]
+                    if savgol_smooth_margin:
+                        # Original behaviour: overwrite the margin's real samples too
+                        real_samples_smoothed += int((smoothed[~in_gap] != signal[run][~in_gap]).sum())
+                        signal[run] = smoothed
+                    else:
+                        # Write back the filled samples only; margin is context
+                        signal[run[in_gap]] = smoothed[in_gap]
+
+    nan_after = int(np.isnan(data).sum())
+
+    report = {
+        "total_values": total_values,
+        "nan_before": nan_before,
+        "nan_filled": nan_before - nan_after,
+        "nan_after": nan_after,
+        "gaps_found": gaps_found,
+        "gaps_filled": gaps_filled,
+        "gaps_skipped_long": gaps_skipped_long,
+        "gaps_skipped_boundary": gaps_skipped_boundary,
+        "real_samples_smoothed": real_samples_smoothed,
+    }
+
+    if verbose:
+        pct = lambda n: n / total_values * 100
+        print()
+        print("=" * 62)
+        print(f"  INTERPOLATION REPORT  —  method: {method.upper()}")
+        print(f"  max gap: {max_gap_seconds}s ({max_gap_frames} frames @ {fps} fps)")
+        print("=" * 62)
+        print(f"  Data shape        : {data.shape}")
+        print(f"  Total values      : {total_values:>10,d}")
+        print(f"  NaN before        : {nan_before:>10,d}  ({pct(nan_before):5.1f}%)")
+        print(f"  Interpolated      : {report['nan_filled']:>10,d}  ({pct(report['nan_filled']):5.1f}%)")
+        print(f"  NaN after         : {nan_after:>10,d}  ({pct(nan_after):5.1f}%)")
+        print("-" * 62)
+        print(f"  Gaps found        : {gaps_found:>6d}  (per keypoint)")
+        print(f"    Filled          : {gaps_filled:>6d}")
+        print(f"    Skipped (long)  : {gaps_skipped_long:>6d}  (> {max_gap_seconds}s)")
+        print(f"    Skipped (edge)  : {gaps_skipped_boundary:>6d}  (leading/trailing/all-NaN)")
+        if savgol_smooth_margin and method == "savgol":
+            print(f"  Real values smoothed: {real_samples_smoothed:>4,d}  (margin around filled gaps)")
+        print("=" * 62)
+
+    return data, report
+
+
+# ============================================================================
+# PLOTTING
+# ============================================================================
+
+# --- Plotting helpers -------------------------------------------------------
+
+# Named camera views for data already in the standard anatomical frame
+# (X right, Y forward, Z up). One source of truth for every animation and
+# viewer below, so "front" means the same thing everywhere.
+_ALIGNED_VIEWS = {
+    "front":    {"elev": 0,  "azim": 90},   # camera at +Y, facing the person
+    "right":    {"elev": 0,  "azim": 0},    # camera at +X, the person's right
+    "back":     {"elev": 0,  "azim": -90},
+    "left":     {"elev": 0,  "azim": 180},
+    "top":      {"elev": 90, "azim": 0},
+    "diagonal": {"elev": 25, "azim": 45},
+}
 
 
 def _connection_color(start, end, skeleton=None):
@@ -158,253 +781,38 @@ def _draw_floor(ax, x_range, y_range, z_range):
                     alpha=0.1, color="gray", linewidth=0, antialiased=True)
 
 
+def _valid_points(points_3d):
+    """All non-NaN points as an (N, 3) array (rows with any NaN dropped)."""
+    pts = np.asarray(points_3d, dtype=float).reshape(-1, 3)
+    return pts[~np.isnan(pts).any(axis=1)]
+
+
 def _compute_bounds(points_3d, padding=200):
     """Compute 1st/99th percentile bounds + padding from (possibly NaN) data."""
-    vf = points_3d[~np.isnan(points_3d)]
-    x_range = [np.percentile(vf[::3], 1) - padding, np.percentile(vf[::3], 99) + padding]
-    y_range = [np.percentile(vf[1::3], 1) - padding, np.percentile(vf[1::3], 99) + padding]
-    z_range = [np.percentile(vf[2::3], 1) - padding, np.percentile(vf[2::3], 99) + padding]
-    return x_range, y_range, z_range
+    vp = _valid_points(points_3d)
+    lo = np.percentile(vp, 1, axis=0) - padding
+    hi = np.percentile(vp, 99, axis=0) + padding
+    return [lo[0], hi[0]], [lo[1], hi[1]], [lo[2], hi[2]]
 
 
-# ============================================================================
-# REPROJECTION ERROR PLOTS
-# ============================================================================
-
-def plot_reprojection_errors(
-    reprojection_errors,
-    mean_reprojection_error=None,
-    median_reprojection_error=None,
-    good_reconstruction_threshold=None,
-    output_path=None,
-    figsize=(14, 8),
-):
-    """
-    Plot reprojection errors over time (top) and as a histogram (bottom).
-
-    Parameters
-    ----------
-    reprojection_errors : np.ndarray
-        Shape (n_frames, n_keypoints, n_cameras) or (n_frames, n_keypoints).
-    mean_reprojection_error : float, optional
-        Overall mean (auto-computed if None).
-    median_reprojection_error : float, optional
-        Overall median (auto-computed if None).
-    good_reconstruction_threshold : float, optional
-        Threshold line in pixels (default 5.0).
-    output_path : str or Path, optional
-        Save figure here.
-    figsize : tuple
-
-    Returns
-    -------
-    matplotlib.figure.Figure
-    """
-    errors = np.asarray(reprojection_errors, dtype=float)
-    axes_to_mean = tuple(range(1, errors.ndim))
-    mean_errors_per_frame = np.nanmean(errors, axis=axes_to_mean)
-
-    flat_valid = errors[~np.isnan(errors)].ravel()
-    if mean_reprojection_error is None:
-        mean_reprojection_error = float(np.mean(flat_valid))
-    if median_reprojection_error is None:
-        median_reprojection_error = float(np.median(flat_valid))
-    if good_reconstruction_threshold is None:
-        good_reconstruction_threshold = 5.0
-
-    fig, axes = plt.subplots(2, 1, figsize=figsize)
-
-    # --- timeseries ---
-    axes[0].plot(mean_errors_per_frame, linewidth=1, alpha=0.7, color="steelblue")
-    axes[0].axhline(mean_reprojection_error, color="red", linestyle="--", linewidth=2,
-                     label=f"Overall Mean: {mean_reprojection_error:.2f}px")
-    axes[0].axhline(good_reconstruction_threshold, color="green", linestyle="--", linewidth=2,
-                     label=f"Good Threshold: {good_reconstruction_threshold:.2f}px")
-    axes[0].set_ylim([0, min(100, np.nanmax(mean_errors_per_frame) * 1.2)])
-    axes[0].set_xlabel("Frame Number", fontsize=12)
-    axes[0].set_ylabel("Mean Reprojection Error (pixels)", fontsize=12)
-    axes[0].set_title("Reprojection Error Over Time", fontsize=14, fontweight="bold")
-    axes[0].legend(fontsize=10)
-    axes[0].grid(True, alpha=0.3)
-
-    # --- histogram ---
-    axes[1].hist(flat_valid, bins=50, alpha=0.7, edgecolor="black", color="steelblue")
-    axes[1].axvline(mean_reprojection_error, color="red", linestyle="--", linewidth=2,
-                     label=f"Mean: {mean_reprojection_error:.2f}px")
-    axes[1].axvline(median_reprojection_error, color="blue", linestyle="--", linewidth=2,
-                     label=f"Median: {median_reprojection_error:.2f}px")
-    axes[1].set_xlabel("Reprojection Error (pixels)", fontsize=12)
-    axes[1].set_ylabel("Count", fontsize=12)
-    axes[1].set_title("Reprojection Error Distribution", fontsize=14, fontweight="bold")
-    axes[1].legend(fontsize=10)
-    axes[1].grid(True, alpha=0.3)
-
-    plt.tight_layout()
-    if output_path is not None:
-        output_path = Path(output_path)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(output_path, dpi=150, bbox_inches="tight")
-        print(f"✓ Reprojection error plot saved to: {output_path}")
-    return fig
+def _box_aspect(x_range, y_range, z_range):
+    """Box aspect matching real-world proportions (falls back to a cube)."""
+    ranges = np.array([x_range[1] - x_range[0],
+                       y_range[1] - y_range[0],
+                       z_range[1] - z_range[0]])
+    return ranges if ranges.min() > 0 else [1, 1, 1]
 
 
-# ============================================================================
-# AUTO-ORIENTATION DETECTION
-# ============================================================================
-
-def detect_person_orientation(points_3d, frame_range=None, skeleton=None):
-    """
-    Detect which way is "up" and which direction the person is facing.
-
-    Parameters
-    ----------
-    points_3d : np.ndarray - (n_frames, n_keypoints, 3)
-    frame_range : tuple, optional - (start, end) slice
-    skeleton : str or PoseDefinition, optional
-        Skeleton providing the anatomy anchors (nose, shoulders, hips,
-        ankles). Defaults to the module skeleton. Raises if the skeleton
-        lacks the required anchors.
-
-    Returns
-    -------
-    dict with keys: up_vector, forward_vector, right_vector,
-         rotation_matrix, ground_plane_z, up_axis, forward_axis
-    """
-    skel = _resolve(skeleton)
-    required = ("nose", "left_shoulder", "right_shoulder",
-                "left_hip", "right_hip", "left_ankle", "right_ankle")
-    if not skel.has_anchors(*required):
-        missing = [r for r in required if r not in skel.anatomy]
-        raise KeyError(
-            f"detect_person_orientation requires anatomy anchors {missing} "
-            f"which skeleton '{skel.skeleton_id}' does not define."
-        )
-    NOSE = skel.anchor("nose")
-    L_SH, R_SH = skel.anchor("left_shoulder"), skel.anchor("right_shoulder")
-    L_HIP, R_HIP = skel.anchor("left_hip"), skel.anchor("right_hip")
-    L_ANK, R_ANK = skel.anchor("left_ankle"), skel.anchor("right_ankle")
-
-    if frame_range is None:
-        n = points_3d.shape[0]
-        start, end = n // 4, 3 * n // 4
-    else:
-        start, end = frame_range
-    sample = points_3d[start:end]
-
-    print("\n" + "=" * 70)
-    print("DETECTING PERSON ORIENTATION")
-    print("=" * 70)
-
-    # --- UP (hips -> shoulders) ---
-    up_vecs = []
-    for f in sample:
-        pts = [f[L_HIP], f[R_HIP], f[L_SH], f[R_SH]]
-        if any(np.any(np.isnan(p)) for p in pts):
-            continue
-        mid_hip = (f[L_HIP] + f[R_HIP]) / 2
-        mid_sh = (f[L_SH] + f[R_SH]) / 2
-        v = mid_sh - mid_hip
-        n_ = np.linalg.norm(v)
-        if n_ > 0:
-            up_vecs.append(v / n_)
-
-    up_vector = np.mean(up_vecs, axis=0) if up_vecs else np.array([0.0, 0, 1])
-    up_vector /= np.linalg.norm(up_vector)
-    print(f"\n✓ UP direction detected: [{up_vector[0]:.3f}, {up_vector[1]:.3f}, {up_vector[2]:.3f}]")
-    print(f"  Dominant axis: {'X' if abs(up_vector[0]) > 0.7 else 'Y' if abs(up_vector[1]) > 0.7 else 'Z'}")
-
-    # --- FORWARD (cross of shoulder line x up, toward nose) ---
-    fwd_vecs = []
-    for f in sample:
-        pts = [f[L_SH], f[R_SH], f[NOSE]]
-        if any(np.any(np.isnan(p)) for p in pts):
-            continue
-        sh_vec = f[L_SH] - f[R_SH]
-        mid_sh = (f[L_SH] + f[R_SH]) / 2
-        nose_dir = f[NOSE] - mid_sh
-        fwd = np.cross(sh_vec, up_vector)
-        if np.dot(fwd, nose_dir) < 0:
-            fwd = -fwd
-        n_ = np.linalg.norm(fwd)
-        if n_ > 0:
-            fwd_vecs.append(fwd / n_)
-
-    forward_vector = np.mean(fwd_vecs, axis=0) if fwd_vecs else np.array([0.0, 1, 0])
-    forward_vector /= np.linalg.norm(forward_vector)
-    print(f"✓ FORWARD direction detected: [{forward_vector[0]:.3f}, {forward_vector[1]:.3f}, {forward_vector[2]:.3f}]")
-
-    # --- RIGHT ---
-    right_vector = np.cross(forward_vector, up_vector)
-    right_vector /= np.linalg.norm(right_vector)
-    print(f"✓ RIGHT direction detected: [{right_vector[0]:.3f}, {right_vector[1]:.3f}, {right_vector[2]:.3f}]")
-
-    # --- Ground plane ---
-    ankle_h = []
-    for f in sample:
-        for idx in [L_ANK, R_ANK]:
-            if not np.any(np.isnan(f[idx])):
-                ankle_h.append(np.dot(f[idx], up_vector))
-    ground_z = np.percentile(ankle_h, 5) if ankle_h else 0.0
-    print(f"✓ Ground plane detected at: {ground_z:.2f} mm along up-axis")
-
-    rotation_matrix = np.column_stack([right_vector, forward_vector, up_vector])
-    print(f"\n✓ Orientation detection complete!")
-
-    return {
-        "up_vector": up_vector,
-        "forward_vector": forward_vector,
-        "right_vector": right_vector,
-        "rotation_matrix": rotation_matrix,
-        "ground_plane_z": ground_z,
-        "up_axis": int(np.argmax(np.abs(up_vector))),
-        "forward_axis": int(np.argmax(np.abs(forward_vector))),
-    }
-
-
-# ============================================================================
-# OPTIMAL CAMERA ANGLES
-# ============================================================================
-
-def get_optimal_camera_angles(orientation_info):
-    """
-    Get optimal camera angles based on detected orientation.
-
-    Returns dict of views, each with elevation, azimuth, description.
-    """
-    forward_vec = orientation_info["forward_vector"]
-    up_axis = np.argmax(np.abs(orientation_info["up_vector"]))
-
-    azimuth_front = np.degrees(np.arctan2(forward_vec[1], forward_vec[0]))
-    azimuth_side = azimuth_front + 90
-    azimuth_back = azimuth_front + 180
-
-    elevation_top = 90 if up_axis >= 1 else 0
-    elevation_front = 0
-
-    return {
-        "front": {"elevation": elevation_front, "azimuth": azimuth_front,
-                   "description": "Looking at person from front"},
-        "back": {"elevation": elevation_front, "azimuth": azimuth_back,
-                  "description": "Looking at person from back"},
-        "left_side": {"elevation": elevation_front, "azimuth": azimuth_side - 90,
-                       "description": "Looking at person from their left side"},
-        "right_side": {"elevation": elevation_front, "azimuth": azimuth_side,
-                        "description": "Looking at person from their right side"},
-        "top": {"elevation": elevation_top, "azimuth": azimuth_front,
-                 "description": "Looking down at person from above"},
-        "diagonal": {"elevation": 30, "azimuth": azimuth_front + 45,
-                      "description": "Diagonal view from front-right"},
-    }
-
-
-# ============================================================================
-# VISUALIZE ORIENTATION (two-panel diagnostic plot)
-# ============================================================================
+# --- Orientation diagnostic -------------------------------------------------
 
 def visualize_orientation(points_3d, orientation, camera_angles, output_path=None,
                           frame_idx=None, skeleton=None):
     """
     Two-panel plot: LEFT = diagonal with orientation arrows, RIGHT = front view.
+
+    Both panels use the detected orientation (camera_angles from
+    get_optimal_camera_angles), so a correct detection shows an upright
+    person; a wrong one shows a tilted or sideways skeleton.
 
     Returns matplotlib.figure.Figure
     """
@@ -430,15 +838,10 @@ def visualize_orientation(points_3d, orientation, camera_angles, output_path=Non
     scale = 500  # mm
 
     # Equal-axis limits
-    valid_all = points_3d[~np.isnan(points_3d)]
-    max_range = np.array([
-        valid_all[::3].max() - valid_all[::3].min(),
-        valid_all[1::3].max() - valid_all[1::3].min(),
-        valid_all[2::3].max() - valid_all[2::3].min(),
-    ]).max() / 2.0
-    mid_x = (valid_all[::3].max() + valid_all[::3].min()) * 0.5
-    mid_y = (valid_all[1::3].max() + valid_all[1::3].min()) * 0.5
-    mid_z = (valid_all[2::3].max() + valid_all[2::3].min()) * 0.5
+    valid_all = _valid_points(points_3d)
+    mins, maxs = valid_all.min(axis=0), valid_all.max(axis=0)
+    max_range = (maxs - mins).max() / 2.0
+    mid_x, mid_y, mid_z = (maxs + mins) * 0.5
 
     # Simplified skeleton connections for this diagnostic plot: drop the
     # dense face mesh, keep torso + limbs.
@@ -480,25 +883,30 @@ def visualize_orientation(points_3d, orientation, camera_angles, output_path=Non
         ax.set_xlim(mid_x - max_range, mid_x + max_range)
         ax.set_ylim(mid_y - max_range, mid_y + max_range)
         ax.set_zlim(mid_z - max_range, mid_z + max_range)
+        ax.set_box_aspect([1, 1, 1])
         ax.set_xlabel("X (mm)", fontsize=10)
         ax.set_ylabel("Y (mm)", fontsize=10)
         ax.set_zlabel("Z (mm)", fontsize=10)
         ax.grid(True, alpha=0.3)
 
+    def _view(ax, name):
+        v = camera_angles[name]
+        ax.view_init(elev=v["elevation"], azim=v["azimuth"], roll=v.get("roll", 0.0))
+        return v
+
     # LEFT panel - diagonal
     ax1 = fig.add_subplot(121, projection="3d")
     _draw_skel(ax1); _draw_arrows(ax1, show_opposites=True); _set_lims(ax1)
-    ax1.view_init(elev=20, azim=45)
+    _view(ax1, "diagonal")
     ax1.set_title("3D View: Detected Orientation\n(Diagonal Perspective)",
                   fontsize=14, fontweight="bold", pad=20)
 
     # RIGHT panel - front
     ax2 = fig.add_subplot(122, projection="3d")
     _draw_skel(ax2); _draw_arrows(ax2, show_opposites=False); _set_lims(ax2)
-    fe = camera_angles["front"]["elevation"]
-    fa = camera_angles["front"]["azimuth"]
-    ax2.view_init(elev=fe, azim=fa)
-    ax2.set_title(f"FRONT View\nElevation: {fe:.1f}°, Azimuth: {fa:.1f}°",
+    v = _view(ax2, "front")
+    ax2.set_title(f"FRONT View\nElevation: {v['elevation']:.1f}°, Azimuth: {v['azimuth']:.1f}°, "
+                  f"Roll: {v.get('roll', 0.0):.1f}°",
                   fontsize=14, fontweight="bold", pad=20)
 
     plt.tight_layout()
@@ -509,57 +917,7 @@ def visualize_orientation(points_3d, orientation, camera_angles, output_path=Non
     return fig
 
 
-# ============================================================================
-# ALIGN POSE TO STANDARD ANATOMICAL FRAME
-# ============================================================================
-
-def align_pose_to_standard_frame(points_3d, orientation=None):
-    """
-    Rotate 3D pose data into the standard anatomical frame:
-        X = medial-lateral (right +),  Y = anterior-posterior (forward +),
-        Z = superior-inferior (up +)
-
-    Parameters
-    ----------
-    points_3d : np.ndarray - (n_frames, n_keypoints, 3) or (n_keypoints, 3)
-    orientation : dict, optional - from detect_person_orientation(); auto-detected if None.
-
-    Returns
-    -------
-    rotated : np.ndarray, rotation_matrix : (3,3), orientation : dict
-    """
-    if orientation is None:
-        if points_3d.ndim == 3:
-            orientation = detect_person_orientation(points_3d)
-        else:
-            raise ValueError("Cannot auto-detect orientation from a single frame. Supply orientation dict.")
-
-    R = np.array([
-        orientation["right_vector"],
-        orientation["forward_vector"],
-        orientation["up_vector"],
-    ])
-
-    if points_3d.ndim == 3:
-        nan_mask = np.any(np.isnan(points_3d), axis=-1)
-        rotated = np.einsum("ij,nkj->nki", R, points_3d)
-        rotated[nan_mask] = np.nan
-    else:
-        nan_mask = np.any(np.isnan(points_3d), axis=-1)
-        rotated = (R @ points_3d.T).T
-        rotated[nan_mask] = np.nan
-
-    up_new = R @ orientation["up_vector"]
-    fwd_new = R @ orientation["forward_vector"]
-    right_new = R @ orientation["right_vector"]
-    print(f"Alignment check  UP->{np.round(up_new, 2)}  FWD->{np.round(fwd_new, 2)}  RIGHT->{np.round(right_new, 2)}")
-
-    return rotated, R, orientation
-
-
-# ============================================================================
-# PLOT ALIGNED SKELETON (inline-friendly, no Qt)
-# ============================================================================
+# --- Static skeleton --------------------------------------------------------
 
 def plot_aligned_skeleton(
     points_3d_aligned,
@@ -668,9 +1026,7 @@ def plot_aligned_skeleton(
     return fig
 
 
-# ============================================================================
-# ANIMATE 3D POSE (single view)
-# ============================================================================
+# --- Single-view animation --------------------------------------------------
 
 def animate_3d_pose(
     points_3d,
@@ -699,18 +1055,21 @@ def animate_3d_pose(
     Parameters
     ----------
     points_3d : np.ndarray - (n_frames, n_keypoints, 3)
+        The named views ('front', 'side', 'top') assume aligned data
+        (align_pose_to_standard_frame); 'rotating' and 'custom' work on any.
     output_path : str - e.g. "pose.mp4"
     fps : int
     frames_to_animate : int or None (all)
-    view_mode : str - 'rotating', 'front', 'side', 'top', 'diagonal', 'custom'
+    view_mode : str - 'rotating', 'front', 'side' (person's right),
+        'top', 'diagonal', 'custom'
     elevation, azimuth_start : float - camera angles
     rotation_speed : float - degrees/frame for rotating mode
     rotation_axis : str - 'z', 'x', 'y', 'both'
     show_floor, show_frame_number, show_timestamp, show_axes : bool
     keypoint_size, line_width : numeric
     figure_size : tuple
-    dpi : int
-    quality : str - 'low', 'medium', 'high', 'ultra'
+    dpi : int - used only when quality is None (a quality preset sets dpi)
+    quality : str or None - 'low', 'medium', 'high', 'ultra'
 
     Returns
     -------
@@ -749,17 +1108,13 @@ def animate_3d_pose(
     print(f"  Output: {output_path}")
 
     x_range, y_range, z_range = _compute_bounds(points_3d)
+    box_aspect = _box_aspect(x_range, y_range, z_range)
 
-    ranges = np.array([x_range[1] - x_range[0],
-                   y_range[1] - y_range[0],
-                   z_range[1] - z_range[0]])
-    
-    box_aspect = ranges if ranges.min() > 0 else [1, 1, 1]
-
+    # Named views follow the anatomical frame (see _ALIGNED_VIEWS)
     view_presets = {
-        "front": {"elev": 0, "azim": 0},
-        "side": {"elev": 0, "azim": 90},
-        "top": {"elev": 90, "azim": 0},
+        "front": _ALIGNED_VIEWS["front"],
+        "side": _ALIGNED_VIEWS["right"],
+        "top": _ALIGNED_VIEWS["top"],
         "diagonal": {"elev": 30, "azim": 45},
         "rotating": {"elev": elevation, "azim": azimuth_start},
         "custom": {"elev": elevation, "azim": azimuth_start},
@@ -769,16 +1124,19 @@ def animate_3d_pose(
     fig = plt.figure(figsize=figure_size, facecolor="white")
     ax = fig.add_subplot(111, projection="3d", facecolor="white")
 
-    def init():
-        ax.clear()
+    def _setup_axes():
         ax.set_xlim(x_range); ax.set_ylim(y_range); ax.set_zlim(z_range)
-        ax.set_box_aspect(box_aspect)   # <-- add this line in both places
+        ax.set_box_aspect(box_aspect)  # real-world proportions
         if show_axes:
             ax.set_xlabel("X (mm)", fontsize=10, labelpad=10)
             ax.set_ylabel("Y (mm)", fontsize=10, labelpad=10)
             ax.set_zlabel("Z (mm)", fontsize=10, labelpad=10)
         else:
             _hide_axes_3d(ax)
+
+    def init():
+        ax.clear()
+        _setup_axes()
         ax.view_init(elev=initial_view["elev"], azim=initial_view["azim"])
         if show_floor:
             _draw_floor(ax, x_range, y_range, z_range)
@@ -786,15 +1144,7 @@ def animate_3d_pose(
 
     def update(frame_num):
         ax.clear()
-        ax.set_xlim(x_range); ax.set_ylim(y_range); ax.set_zlim(z_range)
-        ax.set_box_aspect(box_aspect)   # <-- add this line in both places
-
-        if show_axes:
-            ax.set_xlabel("X (mm)", fontsize=10, labelpad=10)
-            ax.set_ylabel("Y (mm)", fontsize=10, labelpad=10)
-            ax.set_zlabel("Z (mm)", fontsize=10, labelpad=10)
-        else:
-            _hide_axes_3d(ax)
+        _setup_axes()
 
         # View angle
         if view_mode == "rotating":
@@ -857,9 +1207,8 @@ def animate_3d_pose(
     print(f"\n✓ Animation saved! {output_path} ({file_size_mb:.2f} MB, {frames_to_animate / fps:.2f}s)")
     return str(output_path)
 
-# ============================================================================
-# ANIMATE 3D POSE - MULTI-ANGLE (2x2 grid)
-# ============================================================================
+
+# --- Multi-angle animation (2x2 grid) ---------------------------------------
 
 def animate_3d_pose_multiangle(
     points_3d_aligned,
@@ -903,18 +1252,19 @@ def animate_3d_pose_multiangle(
         frames_to_animate = min(frames_to_animate, n_frames)
 
     quality_presets = {"low": (75, 1500), "medium": (100, 3000), "high": (150, 5000), "ultra": (200, 8000)}
-    dpi, bitrate = quality_presets.get(quality, (100, 3000))
+    dpi, bitrate = quality_presets.get(quality, (dpi, 3000))
 
     print(f"\n  Frames: {frames_to_animate}/{n_frames}  FPS: {fps}  Duration: {frames_to_animate / fps:.2f}s")
     print(f"  Quality: {quality} (DPI: {dpi})  Output: {output_path}")
 
     x_range, y_range, z_range = _compute_bounds(points_3d_aligned)
+    box_aspect = _box_aspect(x_range, y_range, z_range)
 
     views = {
-        "Front": {"elev": 0, "azim": 90, "pos": 1},
-        "Right": {"elev": 0, "azim": 0, "pos": 2},
-        "Top": {"elev": 90, "azim": 0, "pos": 3},
-        "Left": {"elev": 0, "azim": 180, "pos": 4},
+        "Front": {**_ALIGNED_VIEWS["front"], "pos": 1},
+        "Right": {**_ALIGNED_VIEWS["right"], "pos": 2},
+        "Top": {**_ALIGNED_VIEWS["top"], "pos": 3},
+        "Left": {**_ALIGNED_VIEWS["left"], "pos": 4},
     }
 
     fig = plt.figure(figsize=figure_size, facecolor="white")
@@ -928,6 +1278,7 @@ def animate_3d_pose_multiangle(
 
     def _setup_subplot(ax, elev, azim, title):
         ax.set_xlim(x_range); ax.set_ylim(y_range); ax.set_zlim(z_range)
+        ax.set_box_aspect(box_aspect)  # real-world proportions, as animate_3d_pose
         if not show_axes:
             ax.set_axis_off(); ax.grid(False)
         ax.view_init(elev=elev, azim=azim)
@@ -953,25 +1304,27 @@ def animate_3d_pose_multiangle(
         return []
 
     print("\nGenerating animation frames...")
-    anim = FuncAnimation(fig, update, init_func=init,
-                         frames=tqdm(range(frames_to_animate), desc="Animating"),
+    anim = FuncAnimation(fig, update, init_func=init, frames=frames_to_animate,
                          interval=1000 / fps, blit=False)
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     print(f"\nSaving video to {output_path}...")
     writer = FFMpegWriter(fps=fps, metadata={"artist": "pose3DAnalysis"},
-                          bitrate=bitrate, codec="h264")
-    anim.save(str(output_path), writer=writer, dpi=dpi)
+                          bitrate=bitrate, codec="libx264")
+
+    with tqdm(total=frames_to_animate, desc="Rendering") as pbar:
+        def progress_callback(current_frame, total_frames):
+            pbar.update(1)
+        anim.save(str(output_path), writer=writer, dpi=dpi, progress_callback=progress_callback)
     plt.close(fig)
 
-    file_size_mb = output_path.stat().st_size / (1024 * 1024)
+    file_size_mb = output_path.stat().st_size / 1_000_000
     print(f"\n✓ Multi-angle animation saved! {output_path} ({file_size_mb:.2f} MB)")
     return str(output_path)
 
-# ============================================================================
-# INTERACTIVE POSE VIEWER
-# ============================================================================
+
+# --- Interactive viewer -----------------------------------------------------
 
 def interactive_pose_viewer(
     points_3d,
@@ -997,6 +1350,7 @@ def interactive_pose_viewer(
     --------
     - Play / Pause button (or press SPACE)
     - Timeline slider   : drag to scrub to any frame
+    - Left / Right keys : step one frame
     - Mouse drag        : rotate the 3D view freely
     - Scroll wheel      : zoom in / out
     - Press 1-5         : snap to preset views
@@ -1005,7 +1359,8 @@ def interactive_pose_viewer(
     Parameters
     ----------
     points_3d : np.ndarray
-        (n_frames, 33, 3), can be raw or pre-aligned. NaNs handled.
+        (n_frames, n_keypoints, 3), can be raw or pre-aligned (preset views
+        assume aligned). NaNs handled.
     fps : int
         Playback frame rate (default 30).
     keypoint_size : int
@@ -1021,7 +1376,6 @@ def interactive_pose_viewer(
     window_title : str
         Window title bar text.
     """
-    import numpy as np
     import matplotlib
     # Try to get an interactive backend
     _backend = matplotlib.get_backend().lower()
@@ -1062,20 +1416,11 @@ def interactive_pose_viewer(
     duration = n_frames / fps
 
     # Bounds (1st-99th percentile + padding)
-    vf = data[~np.isnan(data)]
-    pad = 200
-    x_range = [np.percentile(vf[::3], 1) - pad, np.percentile(vf[::3], 99) + pad]
-    y_range = [np.percentile(vf[1::3], 1) - pad, np.percentile(vf[1::3], 99) + pad]
-    z_range = [np.percentile(vf[2::3], 1) - pad, np.percentile(vf[2::3], 99) + pad]
+    x_range, y_range, z_range = _compute_bounds(data, padding=200)
+    box_aspect = _box_aspect(x_range, y_range, z_range)
 
     # Preset views
-    VIEW_PRESETS = {
-        "front":    {"elev": 0,  "azim": 90},
-        "right":    {"elev": 0,  "azim": 0},
-        "back":     {"elev": 0,  "azim": -90},
-        "top":      {"elev": 90, "azim": 0},
-        "diagonal": {"elev": 25, "azim": 45},
-    }
+    VIEW_PRESETS = {k: _ALIGNED_VIEWS[k] for k in ("front", "right", "back", "top", "diagonal")}
     init_view = VIEW_PRESETS.get(initial_view, VIEW_PRESETS["front"])
 
     # ------------------------------------------------------------------
@@ -1090,7 +1435,7 @@ def interactive_pose_viewer(
     # Slider axes
     ax_slider = fig.add_axes([0.15, 0.045, 0.55, 0.03], facecolor="#e8e8e8")
     slider = Slider(
-        ax_slider, "Time", 0, n_frames - 1,
+        ax_slider, "Time", 0, max(n_frames - 1, 1),
         valinit=0, valstep=1, valfmt="%d",
         color="#45B7D1",
     )
@@ -1119,6 +1464,7 @@ def interactive_pose_viewer(
     # ------------------------------------------------------------------
     def draw_frame(frame_idx):
         """Redraw the skeleton for a given frame, preserving the camera angle."""
+        frame_idx = min(int(frame_idx), n_frames - 1)
         # Remember current view
         elev = ax.elev
         azim = ax.azim
@@ -1164,10 +1510,7 @@ def interactive_pose_viewer(
         ax.set_zlim(z_range)
 
         # Make the 3D box match the real-world proportions
-        ranges = np.array([x_range[1] - x_range[0],
-                        y_range[1] - y_range[0],
-                        z_range[1] - z_range[0]])
-        ax.set_box_aspect(ranges if ranges.min() > 0 else [1, 1, 1])
+        ax.set_box_aspect(box_aspect)
 
         ax.set_xlabel("X (mm)", fontsize=9, labelpad=8)
         ax.set_ylabel("Y (mm)", fontsize=9, labelpad=8)
@@ -1263,228 +1606,6 @@ def interactive_pose_viewer(
     draw_frame(0)
     plt.show()
 
-# ============================================================================
-# INTERPOLATE NANS
-# ============================================================================
-
-def interpolate_nans(
-    points_3d,
-    method="pchip",
-    max_gap_seconds=1.0,
-    fps=30,
-    savgol_window=7,
-    savgol_polyorder=3,
-    verbose=True,
-):
-    """
-    Interpolate short NaN gaps in 3D pose data, leaving long gaps untouched.
-
-    Each keypoint × coordinate is treated as an independent 1-D signal.
-    Only *bounded* gaps (valid data on both sides) up to `max_gap_seconds`
-    are filled.  Leading / trailing NaN runs and gaps longer than the
-    threshold are left as NaN.
-
-    Methods
-    -------
-    "pchip"   : Piecewise Cubic Hermite Interpolating Polynomial.
-               Smooth C1 curve that passes through every data point and
-               **never overshoots** between them.  Best default for mocap:
-               preserves velocity continuity without the ringing artefacts
-               of cubic spline.
-
-    "linear"  : Straight-line interpolation between gap boundaries.
-               Fastest, zero-parameter, and completely safe from overshoot.
-               Fine for 1-3 frame micro-gaps but produces visible kinks at
-               boundary frames for anything longer.
-
-    "savgol"  : Linear interpolation followed by a Savitzky-Golay smoothing
-               pass over the filled region ± a margin.  The SG filter fits
-               a local polynomial (least-squares) so it softens the sharp
-               transitions that linear interp creates, while keeping the
-               overall trajectory close to the data.  Useful when the data
-               around the gap is noisy.  Tune with `savgol_window` (must be
-               odd, default 7) and `savgol_polyorder` (default 3).
-
-    Parameters
-    ----------
-    points_3d : np.ndarray
-        Shape (n_frames, n_keypoints, 3).  Modified in-place is *not* done;
-        a copy is returned.
-    method : str
-        "pchip", "linear", or "savgol".
-    max_gap_seconds : float
-        Gaps longer than this (in seconds) are skipped. Default 1.0 s.
-    fps : int
-        Frame rate, used to convert max_gap_seconds to frames.
-    savgol_window : int
-        Window length for SG filter (odd integer, only used when method="savgol").
-    savgol_polyorder : int
-        Polynomial order for SG filter (only used when method="savgol").
-    verbose : bool
-        Print a summary report.
-
-    Returns
-    -------
-    filled : np.ndarray
-        Same shape as input, with eligible gaps interpolated.
-    report : dict
-        Keys: total_values, nan_before, nan_filled, nan_after,
-              gaps_found, gaps_filled, gaps_skipped_long, gaps_skipped_boundary.
-    """
-    import numpy as np
-    from scipy.interpolate import PchipInterpolator
-    from scipy.signal import savgol_filter
-
-    method = method.lower().strip()
-    if method not in ("pchip", "linear", "savgol"):
-        raise ValueError(f"method must be 'pchip', 'linear', or 'savgol', got '{method}'")
-
-    data = np.array(points_3d, dtype=np.float64)  # copy
-    if data.ndim != 3 or data.shape[2] != 3:
-        raise ValueError(f"Expected (n_frames, n_keypoints, 3), got {data.shape}")
-
-    n_frames, n_kp, _ = data.shape
-    max_gap_frames = int(max_gap_seconds * fps)
-    frames = np.arange(n_frames)
-
-    # Counters
-    total_values = data.size
-    nan_before = int(np.isnan(data).sum())
-    gaps_found = 0
-    gaps_filled = 0
-    gaps_skipped_long = 0
-    gaps_skipped_boundary = 0
-    values_filled = 0
-
-    # Process each keypoint × coordinate independently
-    for kp in range(n_kp):
-        for coord in range(3):
-            signal = data[:, kp, coord]
-            is_nan = np.isnan(signal)
-
-            if not is_nan.any():
-                continue
-            if is_nan.all():
-                # Entirely NaN: nothing to interpolate
-                gaps_found += 1
-                gaps_skipped_boundary += 1
-                continue
-
-            # --- Find bounded gaps ---
-            gap_starts = []
-            gap_ends = []
-            in_gap = False
-            for i in range(n_frames):
-                if is_nan[i] and not in_gap:
-                    in_gap = True
-                    gap_start = i
-                elif not is_nan[i] and in_gap:
-                    in_gap = False
-                    gap_starts.append(gap_start)
-                    gap_ends.append(i)  # exclusive
-            # If still in gap at end → trailing (unbounded)
-            if in_gap:
-                gaps_found += 1
-                gaps_skipped_boundary += 1
-
-            # Classify each bounded gap
-            fill_mask = np.zeros(n_frames, dtype=bool)
-            for gs, ge in zip(gap_starts, gap_ends):
-                gap_len = ge - gs
-                gaps_found += 1
-
-                if gs == 0:
-                    # Leading gap: no left boundary
-                    gaps_skipped_boundary += 1
-                    continue
-
-                if gap_len > max_gap_frames:
-                    gaps_skipped_long += 1
-                    continue
-
-                # Mark for filling
-                fill_mask[gs:ge] = True
-                gaps_filled += 1
-                values_filled += gap_len
-
-            if not fill_mask.any():
-                continue
-
-            # --- Interpolate ---
-            valid = ~is_nan  # original valid points (not yet filled)
-
-            if method == "linear":
-                interp_vals = np.interp(frames[fill_mask], frames[valid], signal[valid])
-                signal[fill_mask] = interp_vals
-
-            elif method == "pchip":
-                pchip = PchipInterpolator(frames[valid], signal[valid])
-                signal[fill_mask] = pchip(frames[fill_mask])
-
-            elif method == "savgol":
-                # Step 1: linear fill
-                interp_vals = np.interp(frames[fill_mask], frames[valid], signal[valid])
-                signal[fill_mask] = interp_vals
-
-                # Step 2: SG smooth over filled regions + margin
-                margin = savgol_window  # frames of context either side
-                smooth_mask = np.zeros(n_frames, dtype=bool)
-                for gs, ge in zip(gap_starts, gap_ends):
-                    if not fill_mask[gs:ge].any():
-                        continue
-                    lo = max(0, gs - margin)
-                    hi = min(n_frames, ge + margin)
-                    smooth_mask[lo:hi] = True
-                # Only smooth where we have continuous data (no remaining NaN)
-                smooth_mask &= ~np.isnan(signal)
-                smooth_indices = np.where(smooth_mask)[0]
-                if len(smooth_indices) >= savgol_window:
-                    # Find contiguous runs to filter independently
-                    breaks = np.where(np.diff(smooth_indices) > 1)[0] + 1
-                    runs = np.split(smooth_indices, breaks)
-                    for run in runs:
-                        if len(run) >= savgol_window:
-                            win = min(savgol_window, len(run))
-                            if win % 2 == 0:
-                                win -= 1
-                            if win >= savgol_polyorder + 2:
-                                signal[run] = savgol_filter(signal[run], win, savgol_polyorder)
-
-            data[:, kp, coord] = signal
-
-    nan_after = int(np.isnan(data).sum())
-
-    report = {
-        "total_values": total_values,
-        "nan_before": nan_before,
-        "nan_filled": nan_before - nan_after,
-        "nan_after": nan_after,
-        "gaps_found": gaps_found,
-        "gaps_filled": gaps_filled,
-        "gaps_skipped_long": gaps_skipped_long,
-        "gaps_skipped_boundary": gaps_skipped_boundary,
-    }
-
-    if verbose:
-        pct = lambda n: n / total_values * 100
-        print()
-        print("=" * 62)
-        print(f"  INTERPOLATION REPORT  —  method: {method.upper()}")
-        print(f"  max gap: {max_gap_seconds}s ({max_gap_frames} frames @ {fps} fps)")
-        print("=" * 62)
-        print(f"  Data shape        : {data.shape}")
-        print(f"  Total values      : {total_values:>10,d}")
-        print(f"  NaN before        : {nan_before:>10,d}  ({pct(nan_before):5.1f}%)")
-        print(f"  Interpolated      : {report['nan_filled']:>10,d}  ({pct(report['nan_filled']):5.1f}%)")
-        print(f"  NaN after         : {nan_after:>10,d}  ({pct(nan_after):5.1f}%)")
-        print("-" * 62)
-        print(f"  Gaps found        : {gaps_found:>6d}")
-        print(f"    Filled          : {gaps_filled:>6d}")
-        print(f"    Skipped (long)  : {gaps_skipped_long:>6d}  (> {max_gap_seconds}s)")
-        print(f"    Skipped (edge)  : {gaps_skipped_boundary:>6d}  (leading/trailing/all-NaN)")
-        print("=" * 62)
-
-    return data, report
 
 # ============================================================================
 # CLI ENTRY POINT
