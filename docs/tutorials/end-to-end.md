@@ -16,10 +16,9 @@
 
 - Plug them in, but **spread them across USB controllers**. Putting every camera onto one controller causes lots of dropped frames. Rob has got better results working with Macs than with Windows PCs.
 
-### Test the connection in camkit3D
+### Check your setup
 
-- See **Stage 0** below.
-- Ask: *do they all connect? Do any drop frames?*
+- When you have connected your cameras, run `camkit3d-camera-check --cams 0 1 2`, which will check your current setup for motion capture readiness. See [Camera check](../camera_check.md).
 
 ### Mount on steady tripods
 

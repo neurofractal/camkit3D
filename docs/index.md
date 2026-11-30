@@ -23,9 +23,13 @@ The code can be used as a stand-alone package or integrated alongside wearable b
 
 **- Install camkit3d**. See [Installation](installation.md).
 
-**- Test the connection in camkit3D**. See [Stage 0](tutorials/end-to-end.md) here.
+**- Check your setup**. When you have connected your cameras, run
 
-*Do they all connect? Any drop frames?*
+```bash
+camkit3d-camera-check --cams 0 1 2
+```
+
+which will check your current setup for motion capture readiness. See [Camera check](camera_check.md).
 
 **- Mount on steady tripods**. Point the cameras at your participant from multiple angles and heights.
 
