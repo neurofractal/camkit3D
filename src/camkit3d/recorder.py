@@ -27,6 +27,7 @@ import numpy as np
 import threading
 import queue
 import time
+import json
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
@@ -34,6 +35,48 @@ import logging
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Timing helpers
+# ---------------------------------------------------------------------------
+def clock_anchor(n: int = 25) -> dict:
+    """Pair time.perf_counter_ns() (frame-timestamp clock) with wall-clock time.
+
+    Keeps the tightest of ``n`` bracketed readings. Wall time for any
+    perf_counter timestamp t_ns is then
+    ``time_ns + (t_ns - perf_counter_ns)``.
+    """
+    best = None
+    for _ in range(n):
+        p0 = time.perf_counter_ns()
+        w = time.time_ns()
+        p1 = time.perf_counter_ns()
+        if best is None or (p1 - p0) < best[2]:
+            best = (p0, w, p1 - p0, p1)
+    p0, w, unc, p1 = best
+    return {"perf_counter_ns": (p0 + p1) // 2, "time_ns": w, "uncertainty_ns": unc,
+            "iso": datetime.fromtimestamp(w / 1e9).isoformat()}
+
+
+def decode_fourcc(value) -> str:
+    """Turn a CAP_PROP_FOURCC value into its four-character code (e.g. 'MJPG')."""
+    v = int(value)
+    if v <= 0:
+        return "n/a"  # backend does not report it (e.g. AVFoundation)
+    s = "".join(chr((v >> (8 * i)) & 0xFF) for i in range(4))
+    return s if s.isprintable() else str(v)
+
+
+def _interval_summary(timestamps: List[float]) -> dict:
+    """Effective rate, median interval and count of long intervals (>1.5x median)."""
+    t = np.asarray(timestamps, dtype=float)
+    d = np.diff(t)
+    med = float(np.median(d))
+    dur = float(t[-1] - t[0])
+    return {"duration_s": dur, "rate_hz": (len(t) - 1) / dur if dur > 0 else float("nan"),
+            "median_dt_ms": med * 1e3, "n_gaps": int(np.sum(d > 1.5 * med)),
+            "n_nonpositive": int(np.sum(d <= 0))}
 
 
 # ---------------------------------------------------------------------------
@@ -109,7 +152,14 @@ class CameraThread(threading.Thread):
         # Recording
         self.video_writer = None
         self.frame_count = 0
+        # Frame timestamps, seconds on time.perf_counter() (monotonic), taken
+        # the instant grab() returns. Kept as a float list for sync.py.
         self.timestamps = []
+        # Full per-frame timing, one tuple per written frame:
+        # (t_grab_ns, t_grab_call_ns, t_retrieve_ns, driver_pos_msec)
+        self.frame_timing = []
+        self.n_queue_full = 0  # frames lost because the write queue was full
+        self.capture_info = {}  # negotiated backend / format / fps
         self._lock = threading.Lock()  # Thread-safe operations
         self._stop_event = threading.Event()  # Clean shutdown signal
         
@@ -151,15 +201,27 @@ class CameraThread(threading.Thread):
             # NOTE: Do NOT set CAP_PROP_BUFFERSIZE=1, it causes the driver to
             # discard frames when the app can't read fast enough
             
-            # Read actual properties
+            # Read actual (negotiated) properties. FPS is kept as a float:
+            # int() would hide e.g. 29.97 or 29.5.
             actual_width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
             actual_height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            actual_fps = int(self.cap.get(cv2.CAP_PROP_FPS))
-            
+            actual_fps = float(self.cap.get(cv2.CAP_PROP_FPS))
+            self.capture_info = {
+                "backend": self.cap.getBackendName(),
+                "width": actual_width,
+                "height": actual_height,
+                "fps_reported": actual_fps,
+                "fourcc": decode_fourcc(self.cap.get(cv2.CAP_PROP_FOURCC)),
+                "auto_exposure": float(self.cap.get(cv2.CAP_PROP_AUTO_EXPOSURE)),
+                "exposure": float(self.cap.get(cv2.CAP_PROP_EXPOSURE)),
+                "name": self.camera_name,
+            }
+
             camera_info = f"Camera {self.camera_id}"
             if self.camera_name:
                 camera_info += f" ({self.camera_name})"
-            camera_info += f": {actual_width}x{actual_height} @ {actual_fps}fps"
+            camera_info += (f": {actual_width}x{actual_height} @ {actual_fps:.3f}fps, "
+                            f"{self.capture_info['fourcc']}, backend {self.capture_info['backend']}")
             logger.info(camera_info)
             
             self.is_connected = True
@@ -206,14 +268,15 @@ class CameraThread(threading.Thread):
         stall the capture thread."""
         while not self._writer_stop.is_set():
             try:
-                frame, timestamp = self._write_queue.get(timeout=0.1)
+                frame, timing = self._write_queue.get(timeout=0.1)
             except queue.Empty:
                 continue
             try:
                 if self.video_writer and self.video_writer.isOpened():
                     self.video_writer.write(frame)
                     self.frame_count += 1
-                    self.timestamps.append(timestamp)
+                    self.timestamps.append(timing[0] / 1e9)
+                    self.frame_timing.append(timing)
             except Exception as e:
                 logger.error(f"Writer thread error for camera {self.camera_id}: {e}")
     
@@ -266,6 +329,8 @@ class CameraThread(threading.Thread):
 
                 self.frame_count = 0
                 self.timestamps = []
+                self.frame_timing = []
+                self.n_queue_full = 0
 
                 # Start the dedicated writer thread. It will sit idle (the
                 # capture loop only enqueues frames once self.recording is True),
@@ -329,11 +394,12 @@ class CameraThread(threading.Thread):
             # Drain any remaining frames in the write queue
             while not self._write_queue.empty():
                 try:
-                    frame, timestamp = self._write_queue.get_nowait()
+                    frame, timing = self._write_queue.get_nowait()
                     if self.video_writer and self.video_writer.isOpened():
                         self.video_writer.write(frame)
                         self.frame_count += 1
-                        self.timestamps.append(timestamp)
+                        self.timestamps.append(timing[0] / 1e9)
+                        self.frame_timing.append(timing)
                 except queue.Empty:
                     break
                 except Exception as e:
@@ -377,9 +443,14 @@ class CameraThread(threading.Thread):
                 continue
             
             try:
-                # grab() is fast and keeps the driver buffer flowing
+                # grab() blocks until the backend hands over the next frame.
+                # Timestamp it the instant grab() returns, on the monotonic
+                # perf_counter clock (time.time() can jump/slew with NTP and
+                # would also include retrieve()'s decode/convert time).
+                t_call = time.perf_counter_ns()
                 grabbed = self.cap.grab()
-                
+                t_grab = time.perf_counter_ns()
+
                 if not grabbed:
                     consecutive_failures += 1
                     logger.warning(f"Failed to grab frame from camera {self.camera_id} ({consecutive_failures})")
@@ -394,27 +465,33 @@ class CameraThread(threading.Thread):
                 
                 # Reset failure counter on success
                 consecutive_failures = 0
-                
-                # retrieve() decodes the grabbed frame
+
+                # Driver/backend sample time for this frame (ms), if the
+                # backend provides one (0 on AVFoundation). Logged so it can
+                # be compared with the host timestamp.
+                driver_ms = self.cap.get(cv2.CAP_PROP_POS_MSEC)
+
+                # retrieve() converts/decodes the grabbed frame
                 ret, frame = self.cap.retrieve()
+                t_retrieve = time.perf_counter_ns()
                 if not ret or frame is None:
                     continue
-                
-                # Record timestamp
-                timestamp = time.time()
-                
+
+                timing = (t_grab, t_call, t_retrieve, driver_ms)
+
                 # If recording, enqueue frame for the writer thread.
                 # The writer thread handles all disk I/O on its own thread,
                 # so periodic OS write-buffer flushes cannot stall us here.
                 if self.recording:
                     try:
-                        self._write_queue.put_nowait((frame, timestamp))
+                        self._write_queue.put_nowait((frame, timing))
                     except queue.Full:
+                        self.n_queue_full += 1
                         logger.warning(f"Camera {self.camera_id} write queue full - disk too slow")
-                
+
                 # Update latest frame for preview (atomic reference swap)
                 self.last_frame = frame
-                self.last_timestamp = timestamp
+                self.last_timestamp = t_grab / 1e9
                         
             except Exception as e:
                 logger.error(f"Error in camera {self.camera_id} loop: {e}")
@@ -528,6 +605,9 @@ class MultiCamRecorder:
         self.is_recording = False
         self.current_trial_name = None
         self.current_trial_dir = None
+        # Recording-level timing events, all on time.perf_counter_ns(), plus
+        # (perf_counter, wall-clock) anchors so wall time can be recovered.
+        self._timing_events: Dict[str, object] = {}
         
         # Open DataPixx connection if enabled
         if self.use_datapixx:
@@ -606,20 +686,30 @@ class MultiCamRecorder:
             logger.error("Failed to prepare recording on any camera")
             return False
 
+        # Pair perf_counter with wall-clock time (cheap, ~25 µs) BEFORE arming
+        # so it does not sit between arming and the trigger.
+        self._timing_events = {"anchor_start": clock_anchor()}
+
         # --- Phase 2: ARM every prepared camera as close to simultaneously as
         # possible. arm_recording() is a single attribute write, so this loop
         # flips all cameras live within microseconds of each other. ---
         for camera in prepared:
             camera.arm_recording()
+        self._timing_events["armed_ns"] = time.perf_counter_ns()
 
         self.is_recording = True
 
         # --- Trigger fires IMMEDIATELY after all cameras are live, so the OPM
-        # start trigger marks t=0 for the (now simultaneous) recordings. ---
+        # start trigger marks t=0 for the (now simultaneous) recordings.
+        # The send is bracketed on perf_counter so the trigger edge can later
+        # be placed on the same clock as the frame timestamps. ---
         if self.use_datapixx:
-            logger.info(f"Sending DataPixx trigger {self.trigger} pulse (start)")
+            t0 = time.perf_counter_ns()
             _dpx_send_trigger(self.trigger)
+            t1 = time.perf_counter_ns()
+            self._timing_events["trigger_start_ns"] = [t0, t1]
             threading.Timer(0.1, _dpx_send_trigger, args=(0,)).start()
+            logger.info(f"Sent DataPixx trigger {self.trigger} pulse (start)")
 
         logger.info(f"Recording started on {len(prepared)} cameras")
         return True
@@ -642,6 +732,7 @@ class MultiCamRecorder:
         # so all cameras cease within microseconds of each other. ---
         for cam_id, camera in self.cameras.items():
             camera.disarm_recording()
+        self._timing_events["disarmed_ns"] = time.perf_counter_ns()
 
         self.is_recording = False
 
@@ -649,9 +740,13 @@ class MultiCamRecorder:
         # slow teardown, so the OPM stop edge marks when recording truly ended,
         # not when the files finished closing. ---
         if self.use_datapixx:
-            logger.info(f"Sending DataPixx trigger {self.trigger} pulse (stop)")
+            t0 = time.perf_counter_ns()
             _dpx_send_trigger(self.trigger)
+            t1 = time.perf_counter_ns()
+            self._timing_events["trigger_stop_ns"] = [t0, t1]
             threading.Timer(0.1, _dpx_send_trigger, args=(0,)).start()
+            logger.info(f"Sent DataPixx trigger {self.trigger} pulse (stop)")
+        self._timing_events["anchor_stop"] = clock_anchor()
 
         # --- Phase 2: FINALIZE every camera (slow: join writer thread, drain
         # queue, release/finalise the .avi). Happens AFTER the trigger, so its
@@ -676,34 +771,101 @@ class MultiCamRecorder:
         return results
     
     def _save_metadata(self, recording_stats: Dict[int, Tuple[int, List[float]]]):
-        """Save recording metadata"""
-        metadata_path = self.base_output_dir / self.current_trial_name / "metadata.txt"
-        
+        """Save recording metadata and per-frame timing.
+
+        Files written to the trial folder:
+
+        - ``metadata.txt``: human-readable summary, including per-camera
+          effective frame rate and timestamp-gap count.
+        - ``camera_<id>_timestamps.npy``: one float64 per written frame,
+          seconds on ``time.perf_counter()`` at the moment ``grab()``
+          returned. Only differences are meaningful; use the anchors in
+          ``recording_timing.json`` to convert to Unix time. (Recordings
+          made before this change stored ``time.time()`` taken after
+          ``retrieve()``.)
+        - ``camera_<id>_frame_timing.npz``: ``t_grab_ns``,
+          ``t_grab_call_ns``, ``t_retrieve_ns`` (int64 perf_counter ns) and
+          ``driver_ms`` (backend ``CAP_PROP_POS_MSEC``), one per frame.
+        - ``recording_timing.json``: clock anchors, arm/disarm times,
+          DataPixx trigger send brackets and each camera's negotiated format.
+        """
+        trial_root = self.base_output_dir / self.current_trial_name
+        metadata_path = trial_root / "metadata.txt"
+
         try:
             with open(metadata_path, 'w') as f:
                 f.write(f"Trial: {self.current_trial_name}\n")
                 f.write(f"Timestamp: {datetime.now().isoformat()}\n")
                 f.write(f"Resolution: {self.width}x{self.height}\n")
                 f.write(f"FPS: {self.fps}\n")
-                f.write(f"Codec: MJPEG (.avi)\n\n")
-                
+                f.write(f"Codec: MJPEG (.avi)\n")
+                f.write("Timestamp clock: time.perf_counter (s) at grab(); "
+                        "see recording_timing.json for wall-clock anchors\n\n")
+
                 for cam_id, (frame_count, timestamps) in recording_stats.items():
                     f.write(f"Camera {cam_id}:\n")
                     f.write(f"  Frames: {frame_count}\n")
-                    if timestamps and len(timestamps) > 0:
-                        f.write(f"  Duration: {timestamps[-1] - timestamps[0]:.2f}s\n")
+                    if timestamps and len(timestamps) > 2:
+                        st = _interval_summary(timestamps)
+                        f.write(f"  Duration: {st['duration_s']:.2f}s\n")
+                        f.write(f"  Effective rate: {st['rate_hz']:.3f} Hz "
+                                f"(median interval {st['median_dt_ms']:.2f} ms)\n")
+                        f.write(f"  Timestamp gaps (>1.5x median): {st['n_gaps']}\n")
+                        if st["n_nonpositive"]:
+                            f.write(f"  WARNING non-increasing timestamps: {st['n_nonpositive']}\n")
+                    cam = self.cameras.get(cam_id)
+                    if cam is not None:
+                        if cam.n_queue_full:
+                            f.write(f"  Frames lost to full write queue: {cam.n_queue_full}\n")
+                        if cam.capture_info:
+                            ci = cam.capture_info
+                            f.write(f"  Negotiated: {ci.get('width')}x{ci.get('height')} "
+                                    f"@ {ci.get('fps_reported', float('nan')):.3f} fps, "
+                                    f"{ci.get('fourcc')}, {ci.get('backend')}\n")
                     f.write("\n")
-            
-            # Save timestamps as numpy arrays
+
+            # Per-camera timestamps (perf_counter seconds; sync.py reads these)
             for cam_id, (_, timestamps) in recording_stats.items():
                 if timestamps and len(timestamps) > 0:
                     try:
-                        np.save(
-                            self.base_output_dir / self.current_trial_name / f"camera_{cam_id}_timestamps.npy",
-                            np.array(timestamps)
-                        )
+                        np.save(trial_root / f"camera_{cam_id}_timestamps.npy",
+                                np.array(timestamps, dtype=np.float64))
                     except Exception as e:
                         logger.error(f"Error saving timestamps for camera {cam_id}: {e}")
+
+            # Full per-frame timing
+            for cam_id, cam in self.cameras.items():
+                ft = list(cam.frame_timing)
+                if not ft:
+                    continue
+                try:
+                    arr = np.array(ft, dtype=np.float64)
+                    np.savez(
+                        trial_root / f"camera_{cam_id}_frame_timing.npz",
+                        t_grab_ns=np.array([r[0] for r in ft], dtype=np.int64),
+                        t_grab_call_ns=np.array([r[1] for r in ft], dtype=np.int64),
+                        t_retrieve_ns=np.array([r[2] for r in ft], dtype=np.int64),
+                        driver_ms=arr[:, 3],
+                    )
+                except Exception as e:
+                    logger.error(f"Error saving frame timing for camera {cam_id}: {e}")
+
+            # Recording-level timing / clock anchors
+            try:
+                info = {
+                    "timestamp_clock": "time.perf_counter",
+                    "timestamp_event": "cv2.VideoCapture.grab() returned",
+                    "events": self._timing_events,
+                    "datapixx": bool(self.use_datapixx),
+                    "cameras": {
+                        str(cid): {**cam.capture_info, "n_queue_full": cam.n_queue_full}
+                        for cid, cam in self.cameras.items()
+                    },
+                }
+                with open(trial_root / "recording_timing.json", "w") as f:
+                    json.dump(info, f, indent=2, default=str)
+            except Exception as e:
+                logger.error(f"Error saving recording_timing.json: {e}")
         except Exception as e:
             logger.error(f"Error in _save_metadata: {e}")
     
