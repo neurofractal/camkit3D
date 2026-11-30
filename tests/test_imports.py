@@ -31,11 +31,34 @@ def test_import_pose3d():
 def test_import_analysis():
     from camkit3d.analysis import (
         animate_3d_pose,
-        animate_3d_pose_auto_orient,
         animate_3d_pose_multiangle,
         detect_person_orientation,
+        get_optimal_camera_angles,
+        visualize_orientation,
         align_pose_to_standard_frame,
+        plot_aligned_skeleton,
         plot_reprojection_errors,
-        SKELETON_CONNECTIONS,
-        BODY_PART_COLORS,
+        interpolate_nans,
+        set_skeleton,
     )
+
+
+def test_load_skeleton():
+    # Skeleton edges/colours come from the packaged descriptors (replaced the
+    # old SKELETON_CONNECTIONS / BODY_PART_COLORS constants in analysis.py).
+    from camkit3d import skeletons
+    pose = skeletons.load()
+    assert len(pose.edges) > 0
+
+
+def test_import_camera_check():
+    from camkit3d.camera_check import run_camera_test, remove_gap_pattern, main
+
+
+def test_lazy_imports():
+    """Recording, sync and the camera check must not pull in MediaPipe."""
+    import subprocess, sys
+    code = ("import sys, camkit3d; from camkit3d import vid_sync, MultiCamRecorder; "
+            "import camkit3d.camera_check; assert 'mediapipe' not in sys.modules; "
+            "assert camkit3d.PoseProcessor is not None and camkit3d.sync.vid_sync is vid_sync")
+    subprocess.run([sys.executable, "-c", code], check=True)
