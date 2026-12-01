@@ -136,7 +136,7 @@ def _dpx_close():
 class CameraThread(threading.Thread):
     """Thread for capturing frames from a single camera - ROBUST VERSION"""
     
-    def __init__(self, camera_id: int, width: int = 1280, height: int = 720, fps: int = 30):
+    def __init__(self, camera_id: int, width: int = 1280, height: int = 720, fps: float = 30):
         super().__init__()
         self.daemon = True  # Daemon thread for automatic cleanup
         self.camera_id = camera_id
@@ -568,7 +568,7 @@ class MultiCamRecorder:
                  camera_ids: List[int] = None,
                  width: int = 1280,
                  height: int = 720,
-                 fps: int = 30,
+                 fps: float = 30,
                  base_output_dir: str = "./recordings",
                  use_datapixx: bool = None,
                  trigger: int = 1):
