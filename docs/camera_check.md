@@ -2,7 +2,7 @@
 
 `camkit3d.camera_check`
 
-Run this once your cameras are connected, and again whenever cameras, cables, the computer or the lighting change. It makes a short test recording at several resolutions with the real CamKit3D recorder and tells you whether the setup is ready for motion capture, and at which resolution to record.
+Run this once your cameras are connected, and again whenever cameras, cables, the computer or the lighting change. It makes a short test recording at several resolutions with the CamKit3D recorder and tells you whether the setup is ready for motion capture, and at which resolution to record.
 
 ```bash
 camkit3d-camera-check --cams 0 1 2 --fps 30
@@ -16,7 +16,7 @@ from camkit3d.camera_check import run_camera_test
 report = run_camera_test(cams=[0, 1, 2], fps=30)
 ```
 
-It records 30 s per resolution, prints the results in the terminal, and writes an interactive HTML report (plus a JSON file with every number) to `./camera_tests`.
+It records 30 s per resolution, prints the results in the terminal, and writes an interactive HTML report (plus a JSON file) to `./camera_tests`.
 
 | Option | Meaning |
 |---|---|
@@ -37,7 +37,7 @@ Each resolution gets a verdict: **PASS**, an amber **PASS** (fine, but with a no
 
 ![Camera check report: verdict, results per resolution and recommendations](images/camera_check/report_summary.png)
 
-*Example report for three cameras recording at 30 Hz (illustrative data). Every resolution passes, so the check recommends the highest.*
+*Example report for three cameras recording at 30 Hz. Every resolution passes, so the check recommends the highest.*
 
 ## Timing charts
 
