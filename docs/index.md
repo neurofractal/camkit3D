@@ -59,7 +59,7 @@ The pipeline is organised as five sequential stages, but you can also use the sc
 - [Anipose](https://anipose.readthedocs.io/) for triangulation methodology
 - [FreeMoCap](https://freemocap.org/) for calibration format and inspiration
 
-We also acknowledge Dr. Patricia Cambalova and Dr. Seb Rieger who have provided invaludable experimental support in the Oxford OPM lab.
+We also acknowledge Dr. Patricia Cambalova and Dr. Seb Rieger who have provided invaluable experimental support in the Oxford OPM lab.
 
 ## Citation
 
