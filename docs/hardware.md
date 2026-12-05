@@ -10,7 +10,7 @@ camKit3D is configured by default for **30 frames per second (FPS)** at **HD 128
 
 #### Recommended webcam
 
-I have been using the **EMEET C960 1080P Webcam with Microphone**, which provides a **90° field of view** and supports 1080p video. [EMEET C960 1080P Webcam on Amazon UK](https://www.amazon.co.uk/dp/B07M6Y7355?th=1&utm_source=chatgpt.com). This is by no means the only webcam you can use and I will be activlely testing higher-spec models.
+I have been using the **EMEET C960 1080P Webcam with Microphone**, which provides a **90° field of view** and supports 1080p video. [EMEET C960 1080P Webcam on Amazon UK](https://www.amazon.co.uk/dp/B07M6Y7355). This is by no means the only webcam you can use and I will be actively testing higher-spec models.
 
 ![webcam](https://raw.githubusercontent.com/neurofractal/camkit3D/main/docs/images/webcam.png){ width="200" }
 
