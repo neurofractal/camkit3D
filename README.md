@@ -69,3 +69,5 @@ We used Claude Opus 4.7, 4.8 and 5.5 (Anthropic) in 2026 to tidy, organise and c
 ## License
 
 GNU GPL v3.0 — see [LICENSE](https://github.com/neurofractal/camkit3D/blob/main/LICENSE) for details.
+
+Copyright © Dr. Robert Seymour and University of Oxford, 2026.
