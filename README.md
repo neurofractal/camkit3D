@@ -62,6 +62,10 @@ Full documentation, including hardware notes, the calibration guide, and an end-
 
 Seymour, R. A., Hill, R., Brookes, M. J., & Woolrich, M. W. (in preparation). *Markerless 3D Motion Capture for Wearable OPM-MEG*.
 
+## AI use statement
+
+We used Claude Opus 4.7, 4.8 and 5.5 (Anthropic) in 2026 to tidy, organise and comment the Python code, and to convert the Python graphical user interfaces into HTML. All AI-assisted output was reviewed and edited by the authors, who take full responsibility for the code and documentation.
+
 ## License
 
 GNU GPL v3.0 — see [LICENSE](https://github.com/neurofractal/camkit3D/blob/main/LICENSE) for details.
