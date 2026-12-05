@@ -65,3 +65,5 @@ Seymour, R. A., Hill, R., Brookes, M. J., & Woolrich, M. W. (in preparation). *M
 ## License
 
 GNU GPL v3.0 — see [LICENSE](https://github.com/neurofractal/camkit3D/blob/main/LICENSE) for details.
+
+Copyright © Dr. Robert Seymour and University of Oxford, 2026.

@@ -3,6 +3,7 @@ site_description: Multi-camera 3D pose estimation pipeline for naturalistic beha
 site_url: https://neurofractal.github.io/camkit3D/
 repo_url: https://github.com/neurofractal/camkit3D
 repo_name: neurofractal/camkit3D
+copyright: Copyright &copy; Dr. Robert Seymour and University of Oxford, 2026.
 
 theme:
   name: material
