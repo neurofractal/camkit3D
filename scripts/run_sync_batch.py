@@ -24,15 +24,22 @@ Usage
     python run_sync_batch.py /path/to/recordings
     python run_sync_batch.py /path/to/recordings --fps 60 --workers 4 --max-diff 50
     python run_sync_batch.py /path/to/recordings --no-plots
+    python run_sync_batch.py /path/to/recordings --fps 29.5 --quiet
 
 Arguments
 ---------
     root_dir        Root directory containing recording subfolders
     --fps           Target FPS for synchronization (default: 30.0)
     --max-diff      Max allowed time difference in ms (default: 50.0)
-    --workers       Number of parallel folders to process (default: cpu_count // 2)
+    --workers       Number of folders processed at the same time (default: cpu_count // 2).
+                    Each uses about one core; keep the total across all batches you run at once
+                    near the number of fast cores (4 on an M3: more gives little extra speed)
     --no-plots      Skip plot generation
     --show-plots    Show plots interactively (default: False when batching)
+    --quiet         Don't print each folder's synchronisation summary (verdicts are still listed)
+
+Each folder gets a sync_report.png (PASSED / CAUTION) in synchronization_plots/. After the
+progress table, each folder's synchronisation summary is printed, then a list of verdicts.
 """
 
 import argparse
@@ -55,7 +62,7 @@ except ImportError:
     print("[WARNING] 'rich' not installed – pip install rich for nice progress bars.\n")
 
 try:
-    from camkit3d.sync import synchronize_videos_to_ideal_fps, plot_sync_results, plot_sync_summary_stats
+    from camkit3d.sync import synchronize_videos_to_ideal_fps, plot_sync_results, print_sync_summary
 except ImportError as e:
     sys.exit(
         f"[ERROR] Could not import camkit3d.sync: {e}\n"
@@ -64,6 +71,10 @@ except ImportError as e:
 
 import matplotlib
 matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+# matplotlib isn't thread-safe: folders are synchronised in parallel, plots one at a time
+_PLOT_LOCK = Lock()
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -173,6 +184,7 @@ class FolderStatus:
         self.frames_total = 0
         self.start_time: float | None = None
         self.end_time: float | None = None
+        self.verdict = ""           # PASSED | CAUTION once synchronised
         self._lock = Lock()
 
     # ── called from worker thread ──────────────────────────────────────────
@@ -201,10 +213,11 @@ class FolderStatus:
             self.state = "plotting"
             self.phase = "generating plots…"
 
-    def mark_done(self, msg: str = ""):
+    def mark_done(self, msg: str = "", verdict: str = ""):
         with self._lock:
             self.state = "done"
             self.phase = msg or "done"
+            self.verdict = verdict
             self.end_time = time.monotonic()
 
     def mark_error(self, msg: str):
@@ -249,30 +262,30 @@ def process_folder(
             status.set_total_frames(total)   # idempotent after first call
             status.update_frames(done)
 
+        # verbose=False: printing from worker threads would break the live table;
+        # summaries are printed after the batch finishes
         results = synchronize_videos_to_ideal_fps(
             trial_folder=str(folder),
             target_fps=target_fps,
             max_time_diff_ms=max_time_diff_ms,
             progress_callback=on_frame,
+            verbose=False,
         )
 
-        if make_plots:
-            status.mark_plotting()
-            plot_sync_results(
+        status.mark_plotting()
+        with _PLOT_LOCK:
+            figs = plot_sync_results(           # also sets results["sync_report"] (verdict)
                 results=results,
                 trial_folder=str(folder),
-                save_plots=True,
+                save_plots=make_plots,
                 show_plots=show_plots,
+                verbose=False,
             )
-            plot_sync_summary_stats(
-                results=results,
-                trial_folder=str(folder),
-                save_plots=True,
-            )
+            plt.close(figs["main"])
 
         n = results.get("frame_count", "?")
         dur = results.get("duration", 0)
-        status.mark_done(f"{n} frames  {dur:.1f}s")
+        status.mark_done(f"{n} frames  {dur:.1f}s", verdict=results["sync_report"]["verdict"])
         return {"folder": folder, "ok": True, "results": results}
 
     except Exception as exc:
@@ -410,8 +423,11 @@ def build_table(statuses: list[FolderStatus], n_workers: int) -> Table:
         else:
             frame_str = "[dim]—[/dim]"
 
-        # Phase column (skip when already shown in frame col)
-        if state in ("done", "error"):
+        # Phase column: the synchronisation verdict once done
+        if state == "done":
+            phase_str = ("[bold yellow]⚠ CAUTION[/bold yellow]" if s.verdict == "CAUTION"
+                         else "[bold green]PASSED[/bold green]")
+        elif state == "error":
             phase_str = ""
         else:
             phase_str = f"[{style}]{phase}[/{style}]"
@@ -451,6 +467,7 @@ def run_batch(
     n_workers: int = 2,
     make_plots: bool = True,
     show_plots: bool = False,
+    verbose: bool = True,
 ):
     folders, skipped = discover_folders(root_dir)
 
@@ -517,8 +534,7 @@ def run_batch(
             # One final render after everything finishes
             live.update(build_table(statuses, n_workers))
 
-        t.join()
-        console.print(build_table(statuses, n_workers))
+        t.join()          # Live (transient=False) leaves the final table on screen
 
     else:
         # Plain fallback
@@ -531,15 +547,29 @@ def run_batch(
 
     executor.shutdown(wait=True)
 
+    # ── per-folder synchronisation summaries ───────────────────────────────
+    all_results.sort(key=lambda r: r["folder"].name)
+    if verbose:
+        for r in all_results:
+            if r["ok"]:
+                print_sync_summary(r["results"], r["results"]["sync_report"].get("png"))
+
     # ── summary ─────────────────────────────────────────────────────────────
     ok  = sum(1 for r in all_results if r["ok"])
     err = len(all_results) - ok
+    verdicts = {r["folder"].name: r["results"]["sync_report"]["verdict"] for r in all_results if r["ok"]}
+    n_caution = sum(v == "CAUTION" for v in verdicts.values())
 
     print("\n" + "═" * 60)
     print(f"  Batch complete:  {ok} succeeded,  {err} failed")
+    print(f"  Synchronisation: {ok - n_caution} PASSED,  {n_caution} CAUTION")
     if skipped:
         print(f"  Skipped:         {len(skipped)} folder(s) with bad layout")
     print("═" * 60)
+    for name, v in verdicts.items():
+        print(f"  {'✓' if v == 'PASSED' else '⚠'}  {name:<28}{v}")
+    if verdicts:
+        print("═" * 60)
 
     if err:
         print("\nFailed folders:")
@@ -569,9 +599,11 @@ def parse_args():
     p.add_argument("root_dir",     type=Path,  help="Root directory containing recording subfolders")
     p.add_argument("--fps",        type=float, default=30.0,           help="Target FPS (default: 30.0)")
     p.add_argument("--max-diff",   type=float, default=50.0,           help="Max time diff in ms (default: 50.0)")
-    p.add_argument("--workers",    type=int,   default=default_workers, help=f"Parallel workers (default: {default_workers})")
+    p.add_argument("--workers",    type=int,   default=default_workers, help=f"Folders processed at the same time (default: {default_workers}); "
+                                                                             "keep the total across batches near the number of fast cores")
     p.add_argument("--no-plots",   action="store_true",                help="Skip plot generation")
     p.add_argument("--show-plots", action="store_true",                help="Show plots interactively")
+    p.add_argument("--quiet",      action="store_true",                help="Don't print each folder's summary")
     return p.parse_args()
 
 
@@ -586,4 +618,5 @@ if __name__ == "__main__":
         n_workers=args.workers,
         make_plots=not args.no_plots,
         show_plots=args.show_plots,
+        verbose=not args.quiet,
     )

@@ -46,6 +46,10 @@ dependencies = [
     "toml>=0.10; python_version < '3.11'",
 ]
 
+[project.scripts]
+# Pre-recording check of the camera setup (frame rate, lost frames, inter-camera timing)
+camkit3d-camera-check = "camkit3d.camera_check:main"
+
 [project.optional-dependencies]
 # DataPixx hardware trigger support (VPixx pypixxlib; not on PyPI - install from VPixx)
 datapixx = ["pypixxlib"]

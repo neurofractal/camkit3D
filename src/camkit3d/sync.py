@@ -18,9 +18,9 @@ Key features:
 - Drop and jitter handling. Because matching is by capture time, a dropped
   frame is covered by reusing the nearest neighbour and a fast-running camera
   simply skips one, so all outputs end up with identical frame counts.
-- Built-in diagnostics. Timing-error statistics plus per-camera plots of
-  raw vs synchronised timing, dropped-frame counts, and error distributions
-  let you judge sync quality at a glance.
+- Sync report. One figure with a PASSED / CAUTION verdict, whether dejittering
+  was applied, each camera's timestamps vs a perfect clock, inter-camera timing,
+  lost frames and things to be cautious about.
 - Tiled review video. Composites all synchronised feeds into one labelled
   grid for quick visual confirmation.
 
@@ -44,6 +44,7 @@ from typing import Dict, Tuple, List, Optional
 
 import numpy as np
 import cv2
+import matplotlib
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 
@@ -92,6 +93,282 @@ def _find_nearest_frame_indices(
     return indices
 
 
+def _read_frame_sequential(cap: cv2.VideoCapture, state: Dict, src_idx: int):
+    """Return frame ``src_idx`` by reading forward from the current position.
+
+    The frame mappings only move forward, so each video can be read once, in
+    order: a repeated index reuses the last frame, skipped frames are passed
+    over with ``grab()`` (no decoding). This gives the same frames as seeking to
+    each one with ``CAP_PROP_POS_FRAMES``, about 10x faster. ``state`` holds
+    ``pos`` (index of the last frame read, -1 at start) and ``frame``.
+    """
+    if src_idx == state["pos"] and state["frame"] is not None:
+        return True, state["frame"]
+    if src_idx < state["pos"]:                      # going backwards: fall back to a seek
+        cap.set(cv2.CAP_PROP_POS_FRAMES, src_idx)
+        state["pos"] = src_idx - 1
+    while state["pos"] < src_idx - 1:               # skip frames that aren't needed
+        if not cap.grab():
+            return False, None
+        state["pos"] += 1
+    ret, frame = cap.read()
+    if ret:
+        state["pos"], state["frame"] = src_idx, frame
+    return ret, frame
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  TIMESTAMP CORRECTION (DEJITTERING)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# Frames are timestamped when they arrive in Python, not when the camera captured
+# them. With certain webcams, the USB/driver passes frames on at its own fixed rate,
+# slightly faster than the camera captures. Each frame therefore arrives a little
+# late, by up to one frame interval (e.g. 0-33 ms at 30 fps), and every so often
+# there is a double-length gap between timestamps. This looks like a dropped frame,
+# but the video still contains every frame.
+#
+# To correct this, we "dejitter" the timestamps, similar to Lab Streaming Layer
+# (LSL): a straight line is fitted to the timestamps and used in their place. Unlike
+# LSL, the line follows the earliest arrivals (the lower edge of the points), because
+# USB delay can only make frames late, never early.
+#
+# Real dropped frames are still detected, as a lasting one-frame jump. If the
+# timestamps don't fit a steady line, the raw timestamps are kept.
+
+def _clock_line(t: np.ndarray, k: np.ndarray) -> Tuple[float, float]:
+    """Fit the straight line (start a, frame period P) that lies just under all arrival times."""
+    from scipy.optimize import linprog
+
+    y = t - t[0]
+    n = len(y)
+    res = linprog(c=[-n, -k.sum()], A_ub=np.column_stack([np.ones(n), k]), b_ub=y,
+                  bounds=[(None, None), (None, None)], method="highs")
+    if not res.success:
+        P, a = np.polyfit(k, y, 1)
+        return float(t[0] + a), float(P)
+    return float(t[0] + res.x[0]), float(res.x[1])
+
+
+def _robust_period(t: np.ndarray, win_s: float = 4.0, with_error: bool = False):
+    """Camera frame period, as the median over short windows (so a lost frame can't skew it).
+
+    With ``with_error`` also returns its standard error.
+    """
+    P0 = float(np.median(np.diff(t)))
+    W = max(20, int(win_s / P0))
+    if len(t) < 2 * W:
+        P = _clock_line(t, np.arange(len(t), dtype=float))[1]
+        return (P, float("inf")) if with_error else P
+    slopes = np.array([_clock_line(t[s:s + W], np.arange(W, dtype=float))[1]
+                       for s in range(0, len(t) - W + 1, W // 2)])
+    P = float(np.median(slopes))
+    if not with_error:
+        return P
+    mad = 1.4826 * np.median(np.abs(slopes - P))
+    return P, float(1.25 * mad / np.sqrt(len(slopes) / 2))   # windows overlap by half
+
+
+def _place_step(r: np.ndarray, d: np.ndarray, i: int, shift: int, W: int) -> int:
+    """Pin down exactly which frame a lost-frame step happened at, near candidate ``i``.
+
+    The right frame is the one that leaves all nearby delays in the normal 0–1 frame range.
+    """
+    lo, hi = max(1, i - W), min(len(r), i + W)
+    idx = np.arange(lo, hi)
+    best, best_score = i, None
+    for c in range(lo, hi):
+        rr = r[lo:hi] - shift * (idx >= c)
+        score = (int(np.sum(rr < -0.05) + np.sum(rr > 1.05)), -float(d[c - 1]))
+        if best_score is None or score < best_score:
+            best, best_score = c, score
+    return best
+
+
+def _number_frames_local(t: np.ndarray, side_s: float = 2.5, look_s: float = 4.0,
+                         beat_s: float = 0.0) -> np.ndarray:
+    """Number the frames, skipping a number wherever a frame was really lost.
+
+    At each long gap, compares the smallest delay a few seconds before and after:
+    a lasting rise of ~1 frame means a real loss.
+    """
+    P = _robust_period(t)
+    k = np.arange(len(t), dtype=float)
+    d = np.diff(t)
+    med = np.median(d)
+    need, look = int(side_s / P), int(look_s / P)
+    for _ in range(100):
+        r = (t - t[0] - P * k) / P
+        best = None
+        for i in np.where(d > 1.5 * med)[0] + 1:
+            if i < need or len(t) - i < need:
+                continue
+            step = r[i:i + look].min() - r[max(0, i - look):i].min()
+            if step > 0.5 and (best is None or step > best[1]):     # frames can be lost, never gained
+                best = (i, step)
+        if best is None:
+            break
+        shift = int(round(best[1]))
+        r_floor = r - np.median([r[j:j + 30].min() for j in range(0, len(r) - 30, 30)]) if len(r) > 60 else r
+        c = _place_step(r_floor, d, best[0], shift, look)
+        k[c:] += shift
+    return k
+
+
+def _number_frames_global(t: np.ndarray, window_s: float = 5.0, beat_s: float = 0.0) -> np.ndarray:
+    """Alternative to :func:`_number_frames_local` that refits the whole line after each loss."""
+    k = np.arange(len(t), dtype=float)
+    d = np.diff(t)
+    med = np.median(d)
+    for _ in range(100):
+        a, P = _clock_line(t, k)
+        r = (t - (a + P * k)) / P
+        W = int(window_s / P)
+        best = None
+        for i in np.where(d > 1.5 * med)[0] + 1:
+            if i < W // 3 or len(t) - i < W // 3:
+                continue
+            step = r[i:i + W].min() - r[max(0, i - W):i].min()
+            if step > 0.5 and (best is None or step > best[1]):     # frames can be lost, never gained
+                best = (i, step)
+        if best is None:
+            break
+        shift = int(round(best[1]))
+        c = _place_step(r - np.min(r), d, best[0], shift, W)
+        k[c:] += shift
+    return k
+
+
+def _robust_floor(t: np.ndarray, k: np.ndarray, P: float, beat_s: float):
+    """Each frame's delay (in frames) and the usual minimum delay F. Returns (r, F, W)."""
+    r = (t - t[0] - P * k) / P
+    W = max(int(max(5.0, 2.2 * beat_s) / P), 20)
+    if len(r) < 2 * W:
+        return r, float(np.min(r)), W
+    starts = sorted(set(list(range(0, len(r) - W + 1, W)) + [len(r) - W]))
+    mins = np.array([r[i:i + W].min() for i in starts])
+    centres = np.array([i + W / 2 for i in starts])
+    slope = np.median(np.diff(mins) / np.diff(centres)) if len(mins) > 2 else 0.0
+    r = r - slope * np.arange(len(r))
+    F = float(np.median(mins - slope * centres))
+    return r, F, W
+
+
+def _regular_gaps(t: np.ndarray) -> Dict:
+    """Detect the USB pattern: double-length gaps recurring at a regular interval."""
+    d = np.diff(t)
+    med = float(np.median(d))
+    single = (d > 1.5 * med) & (d < 2.5 * med)
+    gap_t = t[1:][single]
+    out = {"n_gaps": int(single.sum()), "regular": False, "gap_period_s": float("nan")}
+    if len(gap_t) >= 4:
+        sp = np.diff(gap_t)
+        per = float(np.median(sp))
+        fits = np.abs(sp - np.maximum(1, np.round(sp / per)) * per) <= 2.5 * med
+        out["gap_period_s"] = per
+        out["regular"] = bool(fits.mean() >= 0.7)
+    return out
+
+
+def _fit_quality(t: np.ndarray, k: np.ndarray, beat_s: float,
+                 P_robust: float = None, P_err: float = None) -> Tuple[bool, float, float, np.ndarray]:
+    """Fit the clock line and check it genuinely describes the recording.
+
+    Passes only if: almost all frames are 0–1 frame late; the minimum delay stays
+    the same throughout (no missed losses, no drifting frame rate); and the frame
+    rate matches the short-window estimate.
+    """
+    a, P = _clock_line(t, k)
+    if P_robust is not None:
+        r, F, W = _robust_floor(t, k, P_robust, beat_s)
+        # Frames earlier than the usual minimum delay mean a lost frame was missed
+        # (stricter near the start/end, where losses are hardest to spot).
+        edge = max(int(2.5 / P_robust), 1)
+        if np.any(r[:edge] < F - 0.1) or np.any(r[-edge:] < F - 0.1) or np.any(r < F - 0.3):
+            return False, a, P, t - (a + P * k)
+        tail = r[-W:] > F + 1.0            # ends a whole frame late: missed loss near end
+        if len(tail) >= 2 and tail[-1] and tail[-2]:
+            return False, a, P, t - (a + P * k)
+        n_span = k[-1] - k[0]
+        allowed = max(0.25 * P, 4 * (P_err or 0) * n_span)     # allowed error over the whole recording
+        if abs(P - P_robust) * n_span > allowed:
+            return False, a, P, t - (a + P * k)
+    resid = t - (a + P * k)
+    spread_ok = np.percentile(resid, 99) < 1.3 * P
+    W = max(int(max(5.0, 2.2 * beat_s) / P), 20)
+    if len(t) >= 2 * W:
+        mins = [resid[i:i + W].min() for i in range(0, len(t) - W + 1, W)] + [resid[-W:].min()]
+        floor_ok = np.ptp(mins) < 0.35 * P
+    else:
+        floor_ok = True
+    return bool(spread_ok and floor_ok), a, P, resid
+
+
+def correct_frame_timestamps(t, min_duration_s: float = 3.0) -> Dict:
+    """Dejitter one camera's timestamps: replace arrival times with steady capture times.
+
+    Removes the variable USB delay, similar to LSL's dejittering (see notes above);
+    the video itself is untouched.
+
+    Parameters
+    ----------
+    t : array-like
+        Timestamps (s), one per frame in the video.
+    min_duration_s : float
+        Shorter recordings are left unchanged (the USB pattern must repeat a few times).
+
+    Returns
+    -------
+    dict
+        ``applied``; ``corrected`` (equals ``t`` if not applied); ``reason``;
+        ``rate_hz`` (true frame rate); ``frame_numbers``; ``n_dropped`` and
+        ``dropped_at_s`` (frames really lost); ``regular_gaps``, ``n_gaps``,
+        ``gap_period_s`` (the USB pattern); ``method``; ``typical_shift_ms`` and
+        ``max_shift_ms`` (how much delay was removed).
+
+    If the fit fails its checks, timestamps are returned unchanged. Losses within
+    ~2.5 s of the start or end can't be detected.
+    """
+    t = np.asarray(t, dtype=float)
+    n = len(t)
+    gaps = _regular_gaps(t) if n > 10 else {"n_gaps": 0, "regular": False, "gap_period_s": float("nan")}
+    out = {"applied": False, "corrected": t.copy(), "reason": "", "method": None,
+           "rate_hz": float((n - 1) / (t[-1] - t[0])) if n > 1 and t[-1] > t[0] else float("nan"),
+           "frame_numbers": np.arange(n), "n_dropped": 0, "dropped_at_s": [],
+           "regular_gaps": gaps["regular"], "n_gaps": gaps["n_gaps"], "gap_period_s": gaps["gap_period_s"],
+           "typical_shift_ms": 0.0, "max_shift_ms": 0.0}
+    if n < 30 or t[-1] - t[0] < min_duration_s:
+        out["reason"] = f"recording too short (needs at least {min_duration_s:g} s)"
+        return out
+    beat = gaps["gap_period_s"] if gaps["regular"] else 0.0
+    P_rob, P_err = _robust_period(t, with_error=True)
+    if not np.isfinite(P_err):
+        P_rob, P_err = None, None
+    attempts = [("no lost frames", lambda: np.arange(n, dtype=float)),
+                ("lost frames located (local)", lambda: _number_frames_local(t, beat_s=beat)),
+                ("lost frames located (global)", lambda: _number_frames_global(t, beat_s=beat))]
+    for name, make_k in attempts:
+        try:
+            k = make_k()
+        except Exception:
+            continue
+        if np.any(np.diff(k) < 1):
+            continue
+        ok, a, P, resid = _fit_quality(t, k, beat, P_rob, P_err)
+        if ok:
+            corrected = a + P * k
+            lost = np.where(np.diff(k) > 1)[0] + 1
+            out.update(applied=True, corrected=corrected, method=name, rate_hz=1.0 / P,
+                       frame_numbers=k.astype(np.int64), n_dropped=int(k[-1] - (n - 1)),
+                       dropped_at_s=[round(float(t[i] - t[0]), 2) for i in lost],
+                       typical_shift_ms=float(np.median(resid) * 1e3),
+                       max_shift_ms=float(np.max(resid) * 1e3))
+            return out
+    out["reason"] = ("timestamps don't fit a steady camera clock (frame rate varies, e.g. "
+                     "auto-exposure in dim light, or lost frames couldn't be located)")
+    return out
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 #  SYNCHRONISATION
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -103,6 +380,8 @@ def synchronize_videos_to_ideal_fps(
     out_subdir: str = "synchronized_videos",
     max_time_diff_ms: float = 100.0,
     progress_callback=None,
+    correct_timestamps: bool = True,
+    verbose: bool = True,
 ) -> Dict:
     """Synchronise every camera to an ideal clock at *target_fps*.
 
@@ -111,6 +390,14 @@ def synchronize_videos_to_ideal_fps(
     1. **Load timestamps** - Each camera must have a corresponding
        ``camera_<id>_timestamps.npy`` file in *trial_folder* containing a 1-D
        array of POSIX-style seconds (one entry per captured frame).
+
+    1b. **Correct timestamps** (``correct_timestamps=True``) - Dejitters each
+       camera's timestamps (similar to LSL), removing the variable USB delay so
+       they reflect when frames were actually captured (see
+       :func:`correct_frame_timestamps`).
+       Saves ``camera_<id>_timestamps_corrected.npy`` and
+       ``timestamp_correction.json``; raw files are kept. Applied to all
+       cameras or none, so they share one time base.
 
     2. **Find the common time window** - The overlap region is defined as
        ``[max(start times), min(end times)]`` across all cameras.  Only this
@@ -155,6 +442,10 @@ def synchronize_videos_to_ideal_fps(
         ideal tick a warning is printed (default 100 ms).
     progress_callback : callable or None
         Optional ``callback(frames_done, total_frames)`` for progress bars.
+    correct_timestamps : bool
+        Remove variable USB delay from timestamps before syncing (default True).
+    verbose : bool
+        Print progress to the terminal (default True).
 
     Returns
     -------
@@ -167,16 +458,9 @@ def synchronize_videos_to_ideal_fps(
     raw_dir = trial_folder / raw_videos_subdir
     out_dir = trial_folder / out_subdir
 
-    print(f"\n{'=' * 70}")
-    print(f"Timestamp-based Synchronization to Ideal {target_fps} FPS Clock")
-    print(f"{'=' * 70}")
-    print(f"Trial folder: {trial_folder}")
-    print(f"Raw videos:   {raw_dir}")
-    print(f"Output dir:   {out_dir}")
-    print(f"Target FPS:   {target_fps}")
+    log = print if verbose else (lambda *a, **k: None)
 
     # -- 1. Load timestamps ---------------------------------------------------
-    print(f"\n[1] Loading timestamps...")
 
     ts_files = list(trial_folder.glob("camera_*_timestamps.npy"))
     if not ts_files:
@@ -191,50 +475,62 @@ def synchronize_videos_to_ideal_fps(
             cam_id = int(match.group(1))
             ts = np.load(ts_file)
             timestamps[cam_id] = ts
-            print(f"  Camera {cam_id}: {len(ts)} timestamps, "
-                  f"range: [{ts[0]:.3f}, {ts[-1]:.3f}]s")
 
     camera_ids = sorted(timestamps.keys())
+    log(f"\nSynchronising {trial_folder.name} to {target_fps:g} fps ({len(camera_ids)} cameras)")
+    timestamps_raw = {cid: ts.copy() for cid, ts in timestamps.items()}
+
+    # -- 1b. Check and correct timestamps --------------------------------------
+    corrections: Dict[int, Dict] = {}
+    corrected_used = False
+    if correct_timestamps:
+        log("  Dejittering timestamps ...", end=" ", flush=True)
+        for cam_id in camera_ids:
+            corrections[cam_id] = correct_frame_timestamps(timestamps[cam_id])
+        if all(c["applied"] for c in corrections.values()):
+            corrected_used = True
+            for cam_id in camera_ids:
+                timestamps[cam_id] = corrections[cam_id]["corrected"]
+                np.save(trial_folder / f"camera_{cam_id}_timestamps_corrected.npy", timestamps[cam_id])
+            log("done")
+        else:
+            failed = ", ".join(str(cid) for cid, c in corrections.items() if not c["applied"])
+            log(f"not possible for camera {failed}; raw timestamps used")
+        try:
+            import json
+            summary = {str(cid): {k: v for k, v in c.items() if k not in ("corrected", "frame_numbers")}
+                       for cid, c in corrections.items()}
+            with open(trial_folder / "timestamp_correction.json", "w") as f:
+                json.dump({"used_corrected_timestamps": corrected_used, "cameras": summary}, f, indent=2,
+                          default=lambda o: o.item() if hasattr(o, "item") else str(o))
+        except Exception as e:
+            log(f"  (could not save timestamp_correction.json: {e})")
 
     # -- 2. Global time range (common overlap) ---------------------------------
-    print(f"\n[2] Finding global time range...")
-
     global_start = max(ts[0] for ts in timestamps.values())   # latest start
     global_end   = min(ts[-1] for ts in timestamps.values())   # earliest end
 
-    print(f"  Global start time: {global_start:.3f}s")
-    print(f"  Global end time:   {global_end:.3f}s")
-    print(f"  Duration:          {global_end - global_start:.3f}s")
 
     # -- 3. Ideal timing grid --------------------------------------------------
-    print(f"\n[3] Creating ideal {target_fps} FPS timing grid...")
-
     frame_duration = 1.0 / target_fps
     num_ideal_frames = int(np.floor((global_end - global_start) / frame_duration)) + 1
     ideal_times = global_start + np.arange(num_ideal_frames) * frame_duration
     ideal_times = ideal_times[ideal_times <= global_end]
     num_ideal_frames = len(ideal_times)
 
-    print(f"  Ideal frame count: {num_ideal_frames}")
-    print(f"  Ideal duration:    {ideal_times[-1] - ideal_times[0]:.3f}s")
 
     # -- 4. Locate raw video files ---------------------------------------------
-    print(f"\n[4] Finding video files...")
-
     video_files: Dict[int, Path] = {}
     for cam_id in camera_ids:
         for ext in (".avi", ".mp4", ".mov"):
             video_path = raw_dir / f"camera_{cam_id}{ext}"
             if video_path.exists():
                 video_files[cam_id] = video_path
-                print(f"  Camera {cam_id}: {video_path.name}")
                 break
         if cam_id not in video_files:
             raise FileNotFoundError(f"Video file not found for camera {cam_id}")
 
     # -- 5. Video properties (resolution from first camera) --------------------
-    print(f"\n[5] Getting video properties...")
-
     ref_cam_id = camera_ids[0]
     cap_ref = cv2.VideoCapture(str(video_files[ref_cam_id]))
     if not cap_ref.isOpened():
@@ -244,13 +540,8 @@ def synchronize_videos_to_ideal_fps(
     height_out = int(cap_ref.get(cv2.CAP_PROP_FRAME_HEIGHT))
     cap_ref.release()
 
-    print(f"  Output FPS:        {target_fps:.2f}")
-    print(f"  Output resolution: {width_out}x{height_out} (from camera {ref_cam_id})")
-    print(f"  Output frames:     {num_ideal_frames}")
 
     # -- 6. Build frame mapping (nearest-neighbour in time) --------------------
-    print(f"\n[6] Building frame mappings to ideal clock...")
-
     frame_maps: Dict[int, np.ndarray] = {}
     sync_metrics: Dict[int, Dict] = {}
 
@@ -271,19 +562,12 @@ def synchronize_videos_to_ideal_fps(
             "p99_diff_ms":   float(np.percentile(time_diffs, 99)),
         }
 
-        print(f"  Camera {cam_id}:")
-        print(f"    Mean time diff: {sync_metrics[cam_id]['mean_diff_ms']:.2f} ms")
-        print(f"    Max time diff:  {sync_metrics[cam_id]['max_diff_ms']:.2f} ms")
-        print(f"    RMS time diff:  {sync_metrics[cam_id]['rms_diff_ms']:.2f} ms")
-        print(f"    P95 time diff:  {sync_metrics[cam_id]['p95_diff_ms']:.2f} ms")
-
         bad_matches = np.sum(time_diffs > max_time_diff_ms)
         if bad_matches > 0:
-            print(f"    ⚠ WARNING: {bad_matches}/{len(time_diffs)} frames "
-                  f"exceed {max_time_diff_ms}ms threshold")
+            log(f"  ⚠ Camera {cam_id}: {bad_matches}/{len(time_diffs)} frames more than "
+                f"{max_time_diff_ms:g} ms from the clock")
 
     # -- 7. Write synchronised videos ------------------------------------------
-    print(f"\n[7] Writing synchronized videos...")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     captures: Dict[int, cv2.VideoCapture] = {}
@@ -306,25 +590,21 @@ def synchronize_videos_to_ideal_fps(
             raise RuntimeError(f"Cannot open video writer for camera {cam_id}")
         writers[cam_id] = writer
         output_paths[cam_id] = output_path
-        print(f"  Camera {cam_id}: {output_path.name}")
 
     # -- 8. Process frames -----------------------------------------------------
-    print(f"\n[8] Processing {num_ideal_frames} frames...")
-
+    # Each video is read once, in order (seeking to every frame is ~10x slower)
+    readers: Dict[int, Dict] = {cam_id: {"pos": -1, "frame": None} for cam_id in camera_ids}
     try:
         for frame_idx in range(num_ideal_frames):
             if progress_callback is not None:
                 progress_callback(frame_idx, num_ideal_frames)
             elif frame_idx % 100 == 0:
-                pct = (frame_idx / num_ideal_frames) * 100
-                print(f"  Progress: {pct:.1f}% "
-                      f"({frame_idx}/{num_ideal_frames})", end="\r")
+                log(f"\r  Writing synchronised videos ... {100 * frame_idx / num_ideal_frames:3.0f}%",
+                    end="", flush=True)
 
             for cam_id in camera_ids:
                 src_idx = int(frame_maps[cam_id][frame_idx])
-                cap = captures[cam_id]
-                cap.set(cv2.CAP_PROP_POS_FRAMES, src_idx)
-                ret, frame = cap.read()
+                ret, frame = _read_frame_sequential(captures[cam_id], readers[cam_id], src_idx)
 
                 if not ret:
                     raise RuntimeError(
@@ -337,8 +617,8 @@ def synchronize_videos_to_ideal_fps(
 
                 writers[cam_id].write(frame)
 
-        print(f"\n  Progress: 100.0% ({num_ideal_frames}/{num_ideal_frames})")
-        print(f"  ✓ All frames written")
+        if progress_callback is None:
+            log(f"\r  Writing synchronised videos ... done ({num_ideal_frames} frames)")
 
     finally:
         for cap in captures.values():
@@ -347,8 +627,6 @@ def synchronize_videos_to_ideal_fps(
             writer.release()
 
     # -- 9. Save frame-mapping indices -----------------------------------------
-    print(f"\n[9] Saving frame mappings...")
-
     npz_path = trial_folder / "frame_mappings_to_ideal_fps.npz"
     np.savez(
         npz_path,
@@ -359,11 +637,8 @@ def synchronize_videos_to_ideal_fps(
         global_end=global_end,
         **{f"cam_{cid}_indices": frame_maps[cid] for cid in camera_ids},
     )
-    print(f"  Saved: {npz_path}")
 
     # -- 10. Verify output videos ----------------------------------------------
-    print(f"\n[10] Verifying output videos...")
-
     verification: Dict[int, Dict] = {}
     all_match = True
 
@@ -383,30 +658,13 @@ def synchronize_videos_to_ideal_fps(
             "matches_ideal": ok,
         }
 
-        sym = "✓" if ok else "✗"
-        print(f"  Camera {cam_id}: {sym} {out_fc} frames "
-              f"(expected {num_ideal_frames}), "
-              f"{out_fps:.2f} fps, {out_w}x{out_h}")
         if not ok:
             all_match = False
 
-    if all_match:
-        print(f"\n  ✓ All videos have matching frame counts!")
-    else:
-        print(f"\n  ✗ WARNING: Some videos don't match expected frame count")
+    if not all_match:
+        log("  ⚠ Output videos have different frame counts")
 
-    # -- Summary ---------------------------------------------------------------
-    print(f"\n{'=' * 70}")
-    print(f"Synchronization Complete")
-    print(f"{'=' * 70}")
-    print(f"Synchronized to: Ideal {target_fps} FPS clock")
-    print(f"Output frames: {num_ideal_frames}")
-    print(f"Output FPS: {target_fps:.2f}")
-    print(f"Output resolution: {width_out}x{height_out}")
-    print(f"Time range: {global_start:.3f}s to {global_end:.3f}s")
-    print(f"Duration: {global_end - global_start:.3f}s")
-    print(f"Synchronized videos saved to: {out_dir}")
-    print(f"{'=' * 70}\n")
+    log(f"  Videos saved to: {out_dir}")
 
     return {
         "trial_folder":        str(trial_folder),
@@ -425,201 +683,455 @@ def synchronize_videos_to_ideal_fps(
         "sync_metrics":        sync_metrics,
         "verification":        verification,
         "mapping_file":        str(npz_path),
+        # timestamps used for synchronisation (corrected when the correction was applied)
         "timestamps_original": timestamps,
+        "timestamps_raw":      timestamps_raw,
+        "timestamps_corrected": corrected_used,
+        "timestamp_correction": {cid: {k: v for k, v in c.items() if k not in ("corrected",)}
+                                 for cid, c in corrections.items()},
     }
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-#  PLOTTING
+#  PLOTTING: SYNC REPORT
 # ═══════════════════════════════════════════════════════════════════════════════
+#
+# One figure (sync_report.png): a PASSED / CAUTION verdict, whether dejittering was
+# applied, each camera's time between frames against a perfect clock (raw and
+# dejittered), the time between paired frames of each camera pair, lost frames, and
+# notes. CAUTION if dejittering failed or inter-camera timing is above 20 ms (median).
 
-def _cam_colour_map(camera_ids: List[int]) -> Dict[int, np.ndarray]:
-    """Return a consistent colour for each camera id using matplotlib Set1."""
-    colours = plt.cm.Set1(np.linspace(0, 1, max(len(camera_ids), 9)))
-    return {cid: colours[i] for i, cid in enumerate(camera_ids)}
+# Pastel camera colours as (line, light) pairs; hues follow camera_check.CAM_COLORS.
+_CAM_PASTEL = [("#6F9FD8", "#C9DBF2"), ("#EE9D62", "#F8D6BD"), ("#5DB5A3", "#C3E5DD"),
+               ("#A78BD4", "#DDD3F0"), ("#D6B04A", "#F1E1B2"), ("#DD879D", "#F3CDD7")]
+_PAIR_PASTEL = ["#7FA3D9", "#E9A273", "#6FBCAB", "#AE97D8", "#D9B95E", "#E295A9"]
+_STATUS_COLOURS = {"PASSED": ("#2F7D4F", "#D5EEDC"), "CAUTION": ("#9A5800", "#FBE5BF")}
+_DOT = {"ok": "#5FB37C", "warn": "#E6A23C", "off": "#BDBDBD"}
+_INK, _MUTED, _GRID = "#262626", "#6B6B6B", "#9E9E9E"
+
+INTERCAM_MEDIAN_MS = 20.0    # CAUTION if paired frames of any camera pair are a median of more than this apart
+LOST_PCT_NOTE = 0.1          # list a camera that lost more than this % of its frames (camera_check: lost_pct)
+RATE_TOL = 0.005             # list a camera whose rate is more than 0.5 % off the target fps
+_LAST_REPORT: Dict[int, plt.Figure] = {}
+
+
+def _report_rc() -> Dict:
+    return {
+        "font.family": "sans-serif",
+        "font.sans-serif": ["Arial", "Helvetica", "Liberation Sans", "DejaVu Sans"],
+        "axes.spines.top": False, "axes.spines.right": False,
+        "axes.edgecolor": "#4D4D4D", "axes.linewidth": 1.1,
+        "axes.labelsize": 15, "axes.titlesize": 15, "axes.labelcolor": _INK,
+        "xtick.labelsize": 13, "ytick.labelsize": 13,
+        "xtick.color": "#4D4D4D", "ytick.color": "#4D4D4D",
+        "legend.frameon": False, "legend.fontsize": 13,
+        "figure.facecolor": "white", "savefig.facecolor": "white",
+    }
+
+
+def _cam_colours(camera_ids: List[int]) -> Dict[int, Tuple[str, str]]:
+    return {cid: _CAM_PASTEL[i % len(_CAM_PASTEL)] for i, cid in enumerate(camera_ids)}
+
+
+def _summarise_sync(results: Dict) -> Dict:
+    """Per-camera timing, lost frames, inter-camera pairing, cautions and the verdict."""
+    import itertools
+
+    target = float(results["target_fps"])
+    P = 1.0 / target
+    cams = list(results["camera_ids"])
+    used = results["timestamps_original"]
+    raw = results.get("timestamps_raw") or used
+    corr = results.get("timestamp_correction") or {}
+    used_corrected = bool(results.get("timestamps_corrected"))
+
+    per = {}
+    for cid in cams:
+        t = np.asarray(raw[cid], dtype=float)
+        c = corr.get(cid) or corr.get(str(cid)) or {}
+        if c.get("applied"):   # lost frames are the jumps in the dejittered frame numbers
+            jumps = np.diff(np.asarray(c["frame_numbers"]))
+            idx = np.where(jumps > 1)[0] + 1
+            lost = (jumps[idx - 1] - 1).astype(int)
+            rate = float(c["rate_hz"])
+        else:
+            idx, lost = np.array([], dtype=int), np.array([], dtype=int)
+            rate = (len(t) - 1) / (t[-1] - t[0]) if len(t) > 1 and t[-1] > t[0] else float("nan")
+        n_lost = int(lost.sum())
+        per[cid] = dict(t_raw=t, t_used=np.asarray(used[cid], dtype=float), applied=bool(c.get("applied")),
+                        drop_t=t[idx], drop_n=lost, n_lost=n_lost,
+                        lost_pct=100.0 * n_lost / max(len(t) + n_lost, 1), rate=float(rate),
+                        shift_ms=c.get("typical_shift_ms"), reason=c.get("reason", ""))
+
+    maps = results["frame_mappings"]
+    pairs = []
+    for a, b in itertools.combinations(cams, 2):
+        ta = per[a]["t_used"][np.asarray(maps[a], dtype=int)]
+        tb = per[b]["t_used"][np.asarray(maps[b], dtype=int)]
+        ms = np.abs(ta - tb) * 1e3
+        med = float(np.median(ms))
+        lo, hi = np.percentile(ms, [2.5, 97.5])
+        out_pct = 100.0 * float(np.mean(ms - med > 2 * np.std(ms))) if np.std(ms) > 0 else 0.0
+        pairs.append(dict(a=a, b=b, ms=ms, median=med, lo=float(lo), hi=float(hi), outlier_pct=out_pct))
+
+    # -- dejittering status (one row at the top) --------------------------------
+    if not corr:
+        dejitter = ("off", "Dejittering switched off: raw timestamps used")
+    elif used_corrected:
+        typ = np.median([per[c]["shift_ms"] or 0.0 for c in cams])
+        dejitter = ("ok", f"Dejittering applied to all cameras: USB delay removed ({typ:.0f} ms typical)")
+    else:
+        bad = [str(c) for c in cams if not per[c]["applied"]]
+        dejitter = ("warn", f"Dejittering not applied (camera {', '.join(bad)}): raw timestamps used")
+
+    # -- things to be cautious about ----------------------------------------------
+    cautions: List[str] = []
+    for p in pairs:
+        if p["median"] > INTERCAM_MEDIAN_MS:
+            cautions.append(f"Cameras {p['a']} and {p['b']}: paired frames are {p['median']:.1f} ms apart "
+                            f"(median), above {INTERCAM_MEDIAN_MS:g} ms")
+    if dejitter[0] == "warn":
+        bad = [c for c in cams if not per[c]["applied"]]
+        cautions.append(f"Camera {', '.join(map(str, bad))}: timestamps don't fit a steady clock, so they "
+                        f"keep up to 1 frame of USB delay and lost frames can't be counted")
+    for c in cams:
+        if per[c]["lost_pct"] > LOST_PCT_NOTE:
+            n_l = per[c]["n_lost"]
+            cautions.append(f"Camera {c} lost {n_l} frame{'s' if n_l != 1 else ''} "
+                            f"({per[c]['lost_pct']:.2f}%); each is filled with the nearest frame")
+    off = [c for c in cams if np.isfinite(per[c]["rate"]) and abs(per[c]["rate"] / target - 1) > RATE_TOL]
+    groups: List[List[int]] = []          # cameras at the same rate share one line
+    for c in off:
+        g = next((g for g in groups if abs(per[g[0]]["rate"] - per[c]["rate"]) < 0.05), None)
+        g.append(c) if g else groups.append([c])
+    for g in groups:
+        r = float(np.mean([per[c]["rate"] for c in g]))
+        n_every = max(2, int(round(1.0 / abs(1.0 - r / target))))
+        who = f"Camera {g[0]} runs" if len(g) == 1 else f"Cameras {', '.join(map(str, g))} run"
+        cautions.append(f"{who} at {r:.2f} Hz, not {target:g} fps: about 1 frame in {n_every} is "
+                        f"{'repeated' if r < target else 'skipped'}")
+    ver = results.get("verification") or {}
+    if ver and not all(v.get("matches_ideal", True) for v in ver.values()):
+        cautions.append("Output videos have different frame counts")
+
+    caution = any(p["median"] > INTERCAM_MEDIAN_MS for p in pairs) or dejitter[0] == "warn"
+    verdict = "CAUTION" if caution else "PASSED"
+    return dict(target=target, P=P, cams=cams, per=per, pairs=pairs, dejitter=dejitter,
+                cautions=cautions, verdict=verdict, used_corrected=used_corrected)
+
+
+def _sync_report_figure(results: Dict, title: str, folder: str = "") -> Tuple[plt.Figure, Dict]:
+    from matplotlib.lines import Line2D
+    from matplotlib.transforms import blended_transform_factory
+
+    s = _summarise_sync(results)
+    cams, per, P, target = s["cams"], s["per"], s["P"], s["target"]
+    n, colours = len(cams), _cam_colours(cams)
+    t0 = min(per[c]["t_raw"][0] for c in cams)
+    dur = max(per[c]["t_raw"][-1] for c in cams) - t0
+    unit, ulab = (60.0, "min") if dur > 180 else (1.0, "s")
+    dur_txt = f"{dur / 60:.1f} min" if dur > 180 else f"{dur:.1f} s"
+    P_ms = 1000.0 * P
+
+    # -- layout in inches --------------------------------------------------------
+    W = 17.0
+    xL, xRm = 1.25, 0.55
+    wA = W - xL - xRm
+    strip_h, strip_gap = 1.45, 0.62
+    y_dj = 2.05                                     # dejittering row
+    y_sA = 2.85                                     # section A heading
+    y_A = y_sA + 0.95                               # top of first camera strip
+    y_sB = y_A + n * (strip_h + strip_gap) - strip_gap + 1.55   # section B/C headings
+    y_B = y_sB + 0.6
+    hB = max(3.3, 0.5 * n + 1.2)
+    y_sD = y_B + hB + 1.35                          # notes
+    n_notes = max(1, len(s["cautions"]))
+    H = y_sD + 0.55 + 0.42 * n_notes + 0.45
+    fig = plt.figure(figsize=(W, H))
+    fx = lambda v: v / W
+    fy = lambda v: 1 - v / H
+
+    def heading(x, y, text):
+        fig.text(fx(x), fy(y), text, fontsize=17, fontweight="bold", color=_INK, va="center")
+
+    # -- header ------------------------------------------------------------------
+    fg, bg = _STATUS_COLOURS[s["verdict"]]
+    fig.text(fx(0.5), fy(0.78), f" {s['verdict']} ", fontsize=30, fontweight="bold", color=fg, va="center",
+             bbox=dict(boxstyle="round,pad=0.45", fc=bg, ec="none"))
+    fig.text(fx(3.3), fy(0.62), "Synchronisation report", fontsize=22, fontweight="bold", color=_INK, va="center")
+    fig.text(fx(3.3), fy(1.0), f"{title}   ·   {n} camera{'s' if n != 1 else ''}   ·   "
+             f"{target:g} fps   ·   {dur_txt}", fontsize=14, color=_MUTED, va="center")
+    if folder:
+        fig.text(fx(3.3), fy(1.33), folder, fontsize=12, color=_MUTED, va="center")
+    state, dj_text = s["dejitter"]
+    fig.text(fx(0.55), fy(y_dj), "●", fontsize=15, color=_DOT[state], va="center")
+    fig.text(fx(0.85), fy(y_dj), dj_text, fontsize=15, color=_INK, va="center")
+
+    # -- A: time between frames vs a perfect clock ------------------------------
+    heading(xL - 0.05, y_sA, f"Time between frames vs a perfect {target:g} Hz clock")
+    handles = [Line2D([], [], lw=1.4, ls=(0, (4, 3)), color=_GRID, label=f"Perfect clock ({P_ms:.1f} ms)"),
+               Line2D([], [], ls="", marker="o", ms=7, color=colours[cams[0]][1], label="Raw")]
+    if s["used_corrected"]:
+        handles.append(Line2D([], [], lw=2.6, color=colours[cams[0]][0], label="Dejittered"))
+    fig.legend(handles=handles, loc="center right", bbox_to_anchor=(fx(W - xRm), fy(y_sA)),
+               ncol=len(handles), handletextpad=0.5, columnspacing=1.8)
+
+    xmax = dur / unit
+    rng = np.random.default_rng(0)
+    for i, cid in enumerate(cams):
+        pc, (line, light) = per[cid], colours[cid]
+        top = y_A + i * (strip_h + strip_gap)
+        ax = fig.add_axes([fx(xL), fy(top + strip_h), fx(wA), strip_h / H])
+        d_raw = np.diff(pc["t_raw"]) * 1e3
+        x_raw = (pc["t_raw"][1:] - t0) / unit
+        cap = 4.0 * P_ms
+        hi = min(cap, max(2.4 * P_ms, float(np.max(d_raw)) * 1.08 if len(d_raw) else 0.0))
+        ax.axhline(P_ms, color=_GRID, lw=1.4, ls=(0, (4, 3)), zorder=1)
+        # every long interval is drawn; the ordinary ones are thinned out on long recordings
+        big = d_raw > 1.5 * np.median(d_raw)
+        keep = big.copy()
+        small = np.where(~big)[0]
+        if len(small) > 3000:
+            small = rng.choice(small, 3000, replace=False)
+        keep[small] = True
+        inside = keep & (d_raw <= hi)
+        ax.scatter(x_raw[inside], d_raw[inside], s=14, lw=0, color=light, zorder=2, rasterized=True)
+        over = keep & (d_raw > hi)
+        if over.any():
+            ax.scatter(x_raw[over], np.full(over.sum(), hi), marker="^", s=40, lw=0, color=light,
+                       zorder=2, clip_on=False)
+        if s["used_corrected"]:
+            d_cor = np.diff(pc["t_used"]) * 1e3
+            ax.plot(x_raw, np.minimum(d_cor, hi), color=line, lw=2.4, zorder=3, solid_capstyle="round")
+        ax.set_xlim(0, xmax)
+        ax.set_ylim(0, hi)
+        ax.set_ylabel("ms")
+        ax.yaxis.grid(True, color="#EEEEEE", lw=1)
+        ax.set_axisbelow(True)
+        if i < n - 1:
+            ax.tick_params(labelbottom=False)
+        else:
+            ax.set_xlabel(f"Time ({ulab})")
+        ax.set_title(f"Camera {cid}", loc="left", fontweight="bold", color=_INK, pad=6)
+        ax.set_title(f"{pc['rate']:.2f} Hz", loc="right", fontsize=13, color=_MUTED, pad=6)
+
+    # -- B: inter-camera timing (boxplot + dots) -------------------------------
+    wB = 6.3
+    heading(xL - 0.05, y_sB, "Inter-camera timing")
+    axr = fig.add_axes([fx(xL), fy(y_B + hB), fx(wB), hB / H])
+    pairs = s["pairs"]
+    if pairs:
+        rng = np.random.default_rng(0)
+        shown_max = 0.0
+        for j, p in enumerate(pairs):
+            col = _PAIR_PASTEL[j % len(_PAIR_PASTEL)]
+            v = p["ms"]
+            bp = axr.boxplot([v], positions=[j], widths=0.55, whis=(5, 95), showfliers=False,
+                             patch_artist=True, medianprops=dict(color=col, lw=2.6),
+                             boxprops=dict(facecolor=col, alpha=0.28, edgecolor=col, lw=1.6),
+                             whiskerprops=dict(color=col, lw=1.6), capprops=dict(color=col, lw=1.6))
+            for b in bp["boxes"]:              # keep the edge opaque, fill transparent
+                b.set_edgecolor(col)
+                b.set_alpha(None)
+                b.set_facecolor(matplotlib.colors.to_rgba(col, 0.22))
+            keep = np.abs(v - np.median(v)) <= 2 * np.std(v) if np.std(v) > 0 else np.ones(len(v), bool)
+            d = v[keep]
+            if len(d) > 1500:
+                d = rng.choice(d, 1500, replace=False)
+            axr.scatter(j + rng.uniform(-0.2, 0.2, len(d)), d, s=10, lw=0, color=col, alpha=0.55,
+                        zorder=3, rasterized=True)
+            shown_max = max(shown_max, float(d.max()) if len(d) else 0.0,
+                            float(np.percentile(v, 95)))
+        many = len(pairs) > 3                  # stack the label when boxes are narrow
+        top_y = max(shown_max * (1.32 if many else 1.22), 5.0)
+        for j, p in enumerate(pairs):
+            lab = f"median\n{p['median']:.1f} ms" if many else f"median {p['median']:.1f} ms"
+            axr.text(j, top_y * 0.985, lab, ha="center", va="top", fontsize=13, fontweight="bold",
+                     color=_INK, linespacing=1.15)
+        axr.set_ylim(0, top_y)
+        half, mid = max(len(pairs), 3) / 2, (len(pairs) - 1) / 2   # same box width for 1-3 pairs
+        axr.set_xlim(mid - half + 0.1, mid + half - 0.1)
+        axr.set_xticks(range(len(pairs)))
+        axr.set_xticklabels([f"Cam {p['a']}–{p['b']}" for p in pairs])
+        axr.set_ylabel("Milliseconds")
+        axr.yaxis.grid(True, color="#E6E6E6", lw=1)
+        axr.set_axisbelow(True)
+        axr.tick_params(axis="x", length=0)
+    else:
+        axr.axis("off")
+        axr.text(0.5, 0.5, "Only one camera", ha="center", va="center", fontsize=14, color=_MUTED,
+                 transform=axr.transAxes)
+
+    # -- C: lost frames ----------------------------------------------------------
+    xC = xL + wB + 1.6
+    wC = W - xC - 2.6
+    heading(xC - 0.05, y_sB, "Lost frames")
+    axd = fig.add_axes([fx(xC + 0.9), fy(y_B + hB), fx(wC - 0.9), hB / H])
+    trans = blended_transform_factory(axd.transAxes, axd.transData)
+    xmax = dur / unit
+    for i, cid in enumerate(cams):
+        pc, (line, light) = per[cid], colours[cid]
+        y = n - 1 - i
+        axd.plot([0, xmax], [y, y], color=light, lw=3, solid_capstyle="round", zorder=1)
+        if not pc["applied"]:
+            lab, lc = "not counted", _MUTED
+        elif pc["n_lost"]:
+            sizes = 70 * (1 + np.log2(pc["drop_n"]))
+            axd.scatter((pc["drop_t"] - t0) / unit, np.full(len(sizes), y), s=sizes, color=line,
+                        edgecolor="white", lw=1.2, zorder=3)
+            pct = "<0.01" if pc["lost_pct"] < 0.01 else f"{pc['lost_pct']:.2f}"
+            lab, lc = f"{pc['n_lost']} lost ({pct}%)", _INK
+        else:
+            lab, lc = "none lost", _MUTED
+        axd.text(1.02, y, lab, transform=trans, va="center", fontsize=13, color=lc)
+    axd.set_xlim(0, xmax)
+    axd.set_ylim(-0.6, n - 0.4)
+    axd.set_yticks(range(n))
+    axd.set_yticklabels([f"Camera {c}" for c in reversed(cams)])
+    axd.spines["left"].set_visible(False)
+    axd.tick_params(axis="y", length=0)
+    axd.xaxis.grid(True, color="#EEEEEE", lw=1)
+    axd.set_axisbelow(True)
+    axd.set_xlabel(f"Time ({ulab})")
+
+    # -- D: notes ----------------------------------------------------------------
+    heading(0.55, y_sD, "Notes")
+    if s["cautions"]:
+        for i, txt in enumerate(s["cautions"]):
+            y = y_sD + 0.55 + 0.42 * i
+            fig.text(fx(0.55), fy(y), "●", fontsize=13, color=_DOT["warn"], va="center")
+            fig.text(fx(0.85), fy(y), txt, fontsize=14, color=_INK, va="center")
+    else:
+        fig.text(fx(0.55), fy(y_sD + 0.55), "●", fontsize=13, color=_DOT["ok"], va="center")
+        fig.text(fx(0.85), fy(y_sD + 0.55), "Nothing to flag", fontsize=14, color=_INK, va="center")
+    return fig, s
+
+
+def print_sync_summary(results: Dict, png_path: Optional[str] = None) -> None:
+    """Print the synchronisation summary (verdict, dejittering, inter-camera timing,
+    lost frames and notes) to the terminal. Same content as ``sync_report.png``."""
+    s = _summarise_sync(results)
+    cams, per = s["cams"], s["per"]
+    t0 = min(per[c]["t_raw"][0] for c in cams)
+    dur = max(per[c]["t_raw"][-1] for c in cams) - t0
+    dur_txt = f"{dur / 60:.1f} min" if dur > 180 else f"{dur:.1f} s"
+    folder = Path(results.get("trial_folder", "."))
+    rule = "─" * 64
+    mark = {"ok": "✓", "warn": "⚠", "off": "·"}
+
+    lines = ["", rule, f"  Synchronisation {s['verdict']}",
+             f"  {folder.name}  ·  {len(cams)} cameras  ·  {s['target']:g} fps  ·  {dur_txt}",
+             f"  {folder.resolve()}", rule, ""]
+
+    state, text = s["dejitter"]
+    lines.append(f"  Dejittering")
+    if state == "ok":
+        lines.append(f"    {mark[state]} Applied to all cameras. USB delay removed:")
+        for c in cams:
+            lines.append(f"      Camera {c}   {per[c]['shift_ms']:4.0f} ms typical")
+    else:
+        lines.append(f"    {mark[state]} {text.replace('Dejittering ', '').capitalize()}")
+    lines.append("")
+
+    if s["pairs"]:
+        src = "" if s["used_corrected"] else ", raw timestamps"
+        lines.append(f"  Inter-camera timing{src} (ms between paired frames)")
+        lines.append(f"    {'Pair':<10}{'Median':>8}{'95% interval':>18}{'Outliers':>11}")
+        for p in s["pairs"]:
+            pair = f"Cam {p['a']}–{p['b']}"
+            ci = f"{p['lo']:.1f} – {p['hi']:.1f}"
+            lines.append(f"    {pair:<10}{p['median']:>8.1f}{ci:>18}{p['outlier_pct']:>10.1f}%")
+        lines.append("")
+
+    lines.append("  Lost frames")
+    for c in cams:
+        pc = per[c]
+        if not pc["applied"]:
+            val = "not counted"
+        elif pc["n_lost"]:
+            when = ", ".join(f"{t - t0:.1f} s" for t in pc["drop_t"][:6]) + (" …" if len(pc["drop_t"]) > 6 else "")
+            val = f"{pc['n_lost']:>4}  ({pc['lost_pct']:.2f}%)  at {when}"
+        else:
+            val = f"{0:>4}"
+        lines.append(f"    Camera {c}  {val}")
+    lines.append("")
+
+    lines.append("  Notes")
+    if s["cautions"]:
+        lines += [f"    ⚠ {txt}" for txt in s["cautions"]]
+    else:
+        lines.append("    ✓ Nothing to flag")
+    if png_path:
+        lines += ["", f"  Report: {png_path}"]
+    lines += [rule, ""]
+    print("\n".join(lines))
 
 
 def plot_sync_results(
     results: Dict,
     trial_folder: str,
-    figsize: Tuple[int, int] = (16, 12),
+    figsize: Optional[Tuple[int, int]] = None,
     save_plots: bool = True,
     show_plots: bool = True,
+    verbose: bool = True,
 ) -> Dict:
-    """Create a comprehensive 6-panel diagnostic figure.
+    """Make the synchronisation report figure (``sync_report.png``).
 
-    Panels
-    ------
-    1. **Original frame times vs ideal** - shows how each camera's raw
-       timestamps drift from the perfect clock.
-    2. **Synchronised frame times vs ideal** - same view *after* sync; all
-       cameras should now hug the ideal line.
-    3. **Original timing error** - per-frame signed error (ms) before sync.
-    4. **Synchronised timing error** - per-frame signed error after sync.
-    5. **Frame duration scatter** - inter-frame intervals over time; useful
-       for spotting jitter and dropped frames.
-    6. **Cumulative dropped frames** - running count of frames each camera
-       has dropped relative to the expected cadence.
+    The verdict at the top is **PASSED** or **CAUTION**: CAUTION if dejittering
+    could not be applied, or the paired frames of any camera pair are a median of
+    more than 20 ms apart. The header shows the trial folder, and a row below says
+    whether dejittering was applied.
+
+    Panels: each camera's time between frames vs a perfect clock at ``target_fps``
+    (raw and dejittered); time between paired frames of each camera pair
+    (boxplot); and when frames were lost, per camera. Notes at the bottom list
+    anything to check (dejittering not applied, more than 0.1 % of frames lost, a
+    camera rate more than 0.5 % off ``target_fps``, output videos of different
+    lengths, or the inter-camera timing above).
 
     Parameters
     ----------
     results : dict
         Output of :func:`synchronize_videos_to_ideal_fps`.
     trial_folder : str
-        Path to the trial directory (used for titles and save paths).
-    figsize : tuple
-        Figure size in inches ``(width, height)``.
-    save_plots : bool
-        If True, save PNG and PDF to ``<trial_folder>/synchronization_plots/``.
-    show_plots : bool
-        If True, call ``plt.show()``.
+        Trial directory; the PNG goes to ``<trial_folder>/synchronization_plots/``.
+    figsize : ignored
+        Kept for backwards compatibility; the size adapts to the number of cameras.
+    save_plots, show_plots : bool
+        Save the PNG / call ``plt.show()``.
+    verbose : bool
+        Print the summary to the terminal (default True); see :func:`print_sync_summary`.
 
     Returns
     -------
     figs : dict
-        ``{'main': <Figure>}``
+        ``{'main': <Figure>}``. The verdict, dejittering status and cautions are
+        also stored in ``results['sync_report']``.
     """
     trial_folder = Path(trial_folder)
+    with plt.rc_context(_report_rc()):
+        fig, s = _sync_report_figure(results, trial_folder.name, str(trial_folder.resolve()))
+        results["sync_report"] = {"verdict": s["verdict"], "dejittered": s["dejitter"][0] == "ok",
+                                  "cautions": list(s["cautions"]),
+                                  "pairs": [{k: p[k] for k in ("a", "b", "median", "lo", "hi", "outlier_pct")}
+                                            for p in s["pairs"]],
+                                  "lost_frames": {c: s["per"][c]["n_lost"] if s["per"][c]["applied"] else None
+                                                  for c in s["cams"]}}
+        _LAST_REPORT.clear()
+        _LAST_REPORT[id(results)] = fig
 
-    timestamps_original = results["timestamps_original"]
-    target_fps  = results["target_fps"]
-    camera_ids  = results["camera_ids"]
-    ideal_times = results["ideal_times"]
-
-    # Build synchronised timestamp arrays from the frame mappings
-    timestamps_synced = {
-        cid: timestamps_original[cid][results["frame_mappings"][cid]]
-        for cid in camera_ids
-    }
-
-    t0 = results["global_start"]
-    cam_colors = _cam_colour_map(camera_ids)
-
-    fig = plt.figure(figsize=figsize)
-    gs = fig.add_gridspec(4, 2, hspace=0.3, wspace=0.3)
-    ideal_rel = ideal_times - t0
-
-    # -- Panel 1: Original frame times vs ideal --------------------------------
-    ax1 = fig.add_subplot(gs[0, 0])
-    for cid in camera_ids:
-        ax1.plot(timestamps_original[cid] - t0,
-                 linewidth=2, alpha=0.8, color=cam_colors[cid],
-                 label=f"Cam {cid} (original)")
-    ax1.plot(ideal_rel, "k--", linewidth=1.5, alpha=0.5,
-             label=f"Ideal {target_fps} fps")
-    ax1.set_xlabel("Frame Number", fontsize=11, fontweight="bold")
-    ax1.set_ylabel("Time Since Start (s)", fontsize=11, fontweight="bold")
-    ax1.set_title("Original Frame Times vs Ideal", fontsize=12, fontweight="bold")
-    ax1.legend(loc="best", fontsize=9)
-    ax1.grid(True, alpha=0.3)
-
-    # -- Panel 2: Synchronised frame times vs ideal ----------------------------
-    ax2 = fig.add_subplot(gs[0, 1])
-    for cid in camera_ids:
-        ax2.plot(timestamps_synced[cid] - t0,
-                 linewidth=2, alpha=0.8, color=cam_colors[cid],
-                 label=f"Cam {cid} (synced)")
-    ax2.plot(ideal_rel, "k--", linewidth=1.5, alpha=0.5,
-             label=f"Ideal {target_fps} fps")
-    ax2.set_xlabel("Frame Number", fontsize=11, fontweight="bold")
-    ax2.set_ylabel("Time Since Start (s)", fontsize=11, fontweight="bold")
-    ax2.set_title("Synchronized Frame Times vs Ideal", fontsize=12, fontweight="bold")
-    ax2.legend(loc="best", fontsize=9)
-    ax2.grid(True, alpha=0.3)
-
-    # -- Panel 3: Original timing error ----------------------------------------
-    ax3 = fig.add_subplot(gs[1, 0])
-    for cid in camera_ids:
-        t_orig = timestamps_original[cid]
-        n = min(len(t_orig), len(ideal_times))
-        err = (t_orig[:n] - ideal_times[:n]) * 1000
-        ax3.plot(err, linewidth=2, alpha=0.8, color=cam_colors[cid],
-                 label=f"Cam {cid} (mean: {np.mean(err):.2f}ms)")
-    ax3.axhline(0, color="k", linestyle="--", linewidth=1, alpha=0.5)
-    ax3.set_xlabel("Frame Number", fontsize=11, fontweight="bold")
-    ax3.set_ylabel("Timing Error (ms)", fontsize=11, fontweight="bold")
-    ax3.set_title(f"Original: Error from Ideal {target_fps} FPS",
-                  fontsize=12, fontweight="bold")
-    ax3.legend(loc="best", fontsize=9)
-    ax3.grid(True, alpha=0.3)
-
-    # -- Panel 4: Synchronised timing error ------------------------------------
-    ax4 = fig.add_subplot(gs[1, 1])
-    for cid in camera_ids:
-        err = (timestamps_synced[cid] - ideal_times) * 1000
-        ax4.plot(err, linewidth=2, alpha=0.8, color=cam_colors[cid],
-                 label=f"Cam {cid} (mean: {np.mean(err):.2f}ms)")
-    ax4.axhline(0, color="k", linestyle="--", linewidth=1, alpha=0.5)
-    ax4.set_xlabel("Frame Number", fontsize=11, fontweight="bold")
-    ax4.set_ylabel("Timing Error (ms)", fontsize=11, fontweight="bold")
-    ax4.set_title(f"Synchronized: Error from Ideal {target_fps} FPS",
-                  fontsize=12, fontweight="bold")
-    ax4.legend(loc="best", fontsize=9)
-    ax4.grid(True, alpha=0.3)
-
-    # -- Panel 5: Frame duration scatter ---------------------------------------
-    ax5 = fig.add_subplot(gs[2, :])
-    for cid in camera_ids:
-        t_orig = timestamps_original[cid]
-        if len(t_orig) > 1:
-            dur_ms = np.diff(t_orig) * 1000
-            ax5.scatter(np.arange(len(dur_ms)), dur_ms, s=3, alpha=0.6,
-                        color=cam_colors[cid], label=f"Cam {cid}")
-    ideal_dur = 1000.0 / target_fps
-    ax5.axhline(ideal_dur, color="k", linestyle="--", linewidth=2, alpha=0.7,
-                label=f"Ideal ({ideal_dur:.2f}ms @ {target_fps}fps)")
-    ax5.set_xlabel("Frame Number", fontsize=11, fontweight="bold")
-    ax5.set_ylabel("Frame Duration (ms)", fontsize=11, fontweight="bold")
-    ax5.set_title("Frame Duration Over Time (Original)", fontsize=12, fontweight="bold")
-    ax5.legend(loc="best", fontsize=9, markerscale=3)
-    ax5.grid(True, alpha=0.3)
-    ax5.set_ylim(bottom=0)
-
-    # -- Panel 6: Cumulative dropped frames ------------------------------------
-    ax6 = fig.add_subplot(gs[3, :])
-    expected_dur = 1.0 / target_fps
-    for cid in camera_ids:
-        t_orig = timestamps_original[cid]
-        if len(t_orig) > 1:
-            durations = np.diff(t_orig)
-            dropped = np.maximum(
-                0, np.round(durations / expected_dur).astype(int) - 1
-            )
-            cum_dropped = np.cumsum(dropped)
-            total = int(cum_dropped[-1]) if len(cum_dropped) else 0
-            ax6.plot(np.arange(len(cum_dropped)), cum_dropped,
-                     linewidth=2.5, color=cam_colors[cid], alpha=0.8,
-                     label=f"Cam {cid} (total: {total})")
-    ax6.set_xlabel("Original Frame Number", fontsize=11, fontweight="bold")
-    ax6.set_ylabel("Cumulative Dropped Frames", fontsize=11, fontweight="bold")
-    ax6.set_title("Dropped Frames Over Time (All Cameras)",
-                  fontsize=12, fontweight="bold")
-    ax6.legend(loc="best", fontsize=10)
-    ax6.grid(True, alpha=0.3)
-    ax6.set_ylim(bottom=0)
-
-    fig.suptitle(f"Synchronization Analysis – {trial_folder.name}",
-                 fontsize=14, fontweight="bold", y=0.995)
-
-    # -- Save ------------------------------------------------------------------
-    figs = {"main": fig}
-
-    if save_plots:
-        plot_dir = trial_folder / "synchronization_plots"
-        plot_dir.mkdir(exist_ok=True)
-
-        png_path = plot_dir / "sync_analysis.png"
-        fig.savefig(png_path, dpi=150, bbox_inches="tight")
-        print(f"\n📊 Plots saved to: {png_path}")
-
-        pdf_path = plot_dir / "sync_analysis.pdf"
-        fig.savefig(pdf_path, bbox_inches="tight")
-        print(f"📊 PDF saved to: {pdf_path}")
-
+        if save_plots:
+            plot_dir = trial_folder / "synchronization_plots"
+            plot_dir.mkdir(exist_ok=True)
+            png_path = plot_dir / "sync_report.png"
+            fig.savefig(png_path, dpi=150)
+            results["sync_report"]["png"] = str(png_path)
+        if verbose:
+            png = results["sync_report"].get("png")
+            print_sync_summary(results, str(Path(png).resolve()) if png else None)
     if show_plots:
         plt.show()
-
-    return figs
+    return {"main": fig}
 
 
 def plot_sync_summary_stats(
@@ -627,81 +1139,13 @@ def plot_sync_summary_stats(
     trial_folder: str,
     save_plots: bool = True,
 ) -> plt.Figure:
-    """Create a 2-panel summary figure with bar chart and box plot of timing errors.
+    """Deprecated: the summary is now part of :func:`plot_sync_results` (``sync_report.png``).
 
-    Panel 1 - **Bar chart**: mean / RMS / max timing error for each camera.
-    Panel 2 - **Box plot**: full distribution of timing errors per camera.
-
-    Parameters
-    ----------
-    results : dict
-        Output of :func:`synchronize_videos_to_ideal_fps`.
-    trial_folder : str
-        Path to the trial directory.
-    save_plots : bool
-        If True, save PNG to ``<trial_folder>/synchronization_plots/``.
-
-    Returns
-    -------
-    fig : matplotlib.figure.Figure
+    Returns that report figure (made without saving if it doesn't exist yet).
     """
-    trial_folder = Path(trial_folder)
-
-    camera_ids   = results["camera_ids"]
-    sync_metrics = results["sync_metrics"]
-    target_fps   = results["target_fps"]
-    cam_colors   = _cam_colour_map(camera_ids)
-
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
-
-    # -- Bar chart -------------------------------------------------------------
-    labels, means, rmss, maxes, colors = [], [], [], [], []
-    for cid in camera_ids:
-        m = sync_metrics[cid]
-        labels.append(f"Cam {cid}")
-        means.append(m["mean_diff_ms"])
-        rmss.append(m["rms_diff_ms"])
-        maxes.append(m["max_diff_ms"])
-        colors.append(cam_colors[cid])
-
-    x = np.arange(len(labels))
-    w = 0.25
-    ax1.bar(x - w, means, w, label="Mean", color=colors, alpha=0.8)
-    ax1.bar(x,     rmss,  w, label="RMS",  color=colors, alpha=0.6)
-    ax1.bar(x + w, maxes, w, label="Max",  color=colors, alpha=0.4)
-    ax1.set_xlabel("Camera", fontsize=11, fontweight="bold")
-    ax1.set_ylabel("Timing Error (ms)", fontsize=11, fontweight="bold")
-    ax1.set_title(f"Timing Errors vs Ideal {target_fps} FPS",
-                  fontsize=12, fontweight="bold")
-    ax1.set_xticks(x)
-    ax1.set_xticklabels(labels)
-    ax1.legend()
-    ax1.grid(True, alpha=0.3, axis="y")
-
-    # -- Box plot --------------------------------------------------------------
-    all_diffs = [sync_metrics[cid]["time_diffs_ms"] for cid in camera_ids]
-    bp = ax2.boxplot(all_diffs, labels=labels, patch_artist=True, widths=0.6)
-    for patch, c in zip(bp["boxes"], colors):
-        patch.set_facecolor(c)
-        patch.set_alpha(0.6)
-    ax2.set_xlabel("Camera", fontsize=11, fontweight="bold")
-    ax2.set_ylabel("Timing Error (ms)", fontsize=11, fontweight="bold")
-    ax2.set_title(f"Timing Error Distribution vs Ideal {target_fps} FPS",
-                  fontsize=12, fontweight="bold")
-    ax2.grid(True, alpha=0.3, axis="y")
-    ax2.axhline(0, color="r", linestyle="--", linewidth=1, alpha=0.5)
-
-    fig.suptitle(f"Synchronization Summary – {trial_folder.name}",
-                 fontsize=14, fontweight="bold")
-    plt.tight_layout()
-
-    if save_plots:
-        plot_dir = trial_folder / "synchronization_plots"
-        plot_dir.mkdir(exist_ok=True)
-        path = plot_dir / "sync_summary.png"
-        fig.savefig(path, dpi=150, bbox_inches="tight")
-        print(f"📊 Summary plots saved to: {path}")
-
+    fig = _LAST_REPORT.get(id(results))
+    if fig is None:
+        fig = plot_sync_results(results, trial_folder, save_plots=False, show_plots=False, verbose=False)["main"]
     return fig
 
 
@@ -719,11 +1163,13 @@ def vid_sync(
     figsize: Tuple[int, int] = (16, 12),
     save_plots: bool = True,
     show_plots: bool = True,
+    correct_timestamps: bool = True,
+    verbose: bool = True,
 ) -> Tuple[Dict, Dict]:
     """One-call entry point: synchronise videos **and** generate all plots.
 
     This simply calls :func:`synchronize_videos_to_ideal_fps` followed by
-    :func:`plot_sync_results` and :func:`plot_sync_summary_stats`, returning
+    :func:`plot_sync_results` (the ``sync_report.png`` figure), returning
     everything in a neat bundle.
 
     Parameters
@@ -732,17 +1178,20 @@ def vid_sync(
         Path to the trial directory.
     target_fps : float
         Desired output FPS (default 30).
-    raw_videos_subdir, out_subdir, max_time_diff_ms, progress_callback
+    raw_videos_subdir, out_subdir, max_time_diff_ms, progress_callback, correct_timestamps
         Forwarded to :func:`synchronize_videos_to_ideal_fps`.
     figsize, save_plots, show_plots
         Forwarded to :func:`plot_sync_results`.
+    verbose : bool
+        Print progress and the synchronisation summary (default True).
 
     Returns
     -------
     results : dict
         Synchronisation results (metrics, paths, mappings, etc.).
     figs : dict
-        Matplotlib figures - ``'main'`` and ``'summary'``.
+        ``{'main': <Figure>, 'summary': <same Figure>}``; the PASSED / CAUTION
+        verdict is in ``results['sync_report']``.
 
     Example
     -------
@@ -757,6 +1206,8 @@ def vid_sync(
         out_subdir=out_subdir,
         max_time_diff_ms=max_time_diff_ms,
         progress_callback=progress_callback,
+        correct_timestamps=correct_timestamps,
+        verbose=verbose,
     )
 
     figs = plot_sync_results(
@@ -765,13 +1216,10 @@ def vid_sync(
         figsize=figsize,
         save_plots=save_plots,
         show_plots=show_plots,
+        verbose=verbose,
     )
 
-    figs["summary"] = plot_sync_summary_stats(
-        results=results,
-        trial_folder=trial_folder,
-        save_plots=save_plots,
-    )
+    figs["summary"] = figs["main"]          # kept for backwards compatibility
 
     return results, figs
 
