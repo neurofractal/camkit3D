@@ -48,6 +48,20 @@ pip install -e ".[dev]"
 
 **Requirements:** Python ≥ 3.9, USB 3.0 ports for multi-camera recording, and a TOML camera calibration file (compatible with [Anipose](https://anipose.readthedocs.io/) and [FreeMoCap](https://freemocap.org/) workflows).
 
+## Getting started
+
+When you have connected your cameras, run
+
+```bash
+camkit3d-camera-check --cams 0 1 2
+```
+
+which will check your current setup for motion capture readiness: frame rate, lost frames, USB bandwidth and how precisely the cameras line up, at several resolutions. It writes an interactive report with recommendations. See the [camera check guide](docs/camera_check.md).
+
+<p align="center">
+  <img src="docs/images/camera_check/report_summary.png" width="700">
+</p>
+
 ## Documentation
 
 Full documentation, including hardware notes, the calibration guide, and an end-to-end walkthrough, lives in the [docs](docs/index.md). Start with the [installation guide](docs/installation.md).
