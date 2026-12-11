@@ -21,3 +21,6 @@ venv/
 .vscode/
 .idea/
 *.pyc
+
+# Local recordings (not for GitHub)
+recordings/
