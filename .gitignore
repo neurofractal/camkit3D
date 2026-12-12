@@ -24,3 +24,6 @@ venv/
 
 # Local recordings (not for GitHub)
 recordings/
+
+# Private internal docs (not for GitHub)
+internal_docs/

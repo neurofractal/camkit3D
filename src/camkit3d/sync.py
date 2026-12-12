@@ -1,12 +1,12 @@
 """Timestamp-based multi-camera video synchronization and plotting for CamKit3D.
 
 When several cameras record at once, each has its own internal clock and its
-own frame drops and timing jitter, so frame 100 on one camera is not the same
-instant as frame 100 on another. Lining up frame numbers therefore does NOT
+own frame drops and timing jitter. Frame number 100 on one camera may not be 
+the same as frame 100 on another. Lining up frame numbers does NOT
 give temporally aligned video.
 
 This module resynchronises the recordings against a common reference clock and
-provides diagnostics to confirm the result.
+provides diagnostics to confirm the synchronization is working correctly.
 
 Key features:
 
@@ -15,17 +15,16 @@ Key features:
   to all cameras, then picks each camera's nearest real frame by timestamp.
   Every camera is treated equally and the output tracks the desired FPS as
   closely as the data allow.
-- Drop and jitter handling. Because matching is by capture time, a dropped
-  frame is covered by reusing the nearest neighbour and a fast-running camera
-  simply skips one, so all outputs end up with identical frame counts.
+- Drop and jitter handling. A dropped frame is corrected by reusing the 
+  nearest frame neighbour. A fast-running camera skips a frame. All videos 
+  are output with the same number of frames.
 - Sync report. One figure with a PASSED / CAUTION verdict, whether dejittering
   was applied, each camera's timestamps vs a perfect clock, inter-camera timing,
-  lost frames and things to be cautious about.
+  lost frames and things the user should be cautious about.
 - Output check. Re-opens the written videos and confirms frame count,
-  duration, frame rate and resolution match across cameras
-  (:func:`verify_synced_videos`).
-- Tiled review video. Composites all synchronised feeds into one labelled
-  grid for quick visual confirmation.
+  duration, frame rate and resolution match across cameras.
+- Tiled review video. For quality checking the videos by eye this combines
+ synchronised videos into a grid in one video.
 
 Quick-start:
 
@@ -33,8 +32,6 @@ Quick-start:
 
     trial = "./recordings/2026-02-04_12-00-00"
     results, figs = vid_sync(trial, target_fps=30.0)
-
-Dependencies: numpy, opencv-python, matplotlib
 
 Author: Dr. Robert Seymour, OHBA, University of Oxford
 License: GNU General Public License v3, 2026
@@ -129,7 +126,8 @@ def _read_frame_sequential(cap: cv2.VideoCapture, state: Dict, src_idx: int):
 # slightly faster than the camera captures. Each frame therefore arrives a little
 # late, by up to one frame interval (e.g. 0-33 ms at 30 fps), and every so often
 # there is a double-length gap between timestamps. This looks like a dropped frame,
-# but the video still contains every frame.
+# but the camera actually captured every frame perfectly - it's just the delivery
+# of frames over USB that is jittered.
 #
 # To correct this, we "dejitter" the timestamps, similar to Lab Streaming Layer
 # (LSL): a straight line is fitted to the timestamps and used in their place. Unlike
@@ -483,7 +481,7 @@ def synchronize_videos_to_ideal_fps(
     ---------------------------
     1. **Load timestamps** - Each camera must have a corresponding
        ``camera_<id>_timestamps.npy`` file in *trial_folder* containing a 1-D
-       array of POSIX-style seconds (one entry per captured frame).
+       array of Unix time (one entry per captured frame).
 
     1b. **Correct timestamps** (``correct_timestamps=True``) - Dejitters each
        camera's timestamps (similar to LSL), removing the variable USB delay so
@@ -500,9 +498,9 @@ def synchronize_videos_to_ideal_fps(
 
     3. **Build an ideal timing grid** - A perfect array of timestamps at
        exactly ``1 / target_fps`` spacing is created over the common window.
-       This is the "reference clock" that all cameras will be mapped onto.
+       This is the "reference clock" that all cameras are mapped onto.
 
-    4. **Map real frames → ideal ticks** - For each ideal tick and each camera
+    4. **Map real frames to ideal ticks** - For each ideal tick and each camera
        the nearest real frame (by timestamp) is selected.  A single source
        frame may be reused (if the camera dropped a frame) or skipped (if the
        camera ran slightly fast).
@@ -1165,8 +1163,9 @@ def plot_sync_results(
     """Make the synchronisation report figure (``sync_report.png``).
 
     The verdict at the top is **PASSED** or **CAUTION**: CAUTION if dejittering
-    could not be applied, or the paired frames of any camera pair are a median of
-    more than 20 ms apart. The header shows the trial folder, and a row below says
+    could not be applied, the paired frames of any camera pair are a median of
+    more than 20 ms apart, or the written videos don't match (frame count,
+    duration, fps or resolution; see :func:`verify_synced_videos`). The header shows the trial folder, and a row below says
     whether dejittering was applied.
 
     Panels: each camera's time between frames vs a perfect clock at ``target_fps``
