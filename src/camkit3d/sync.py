@@ -21,6 +21,9 @@ Key features:
 - Sync report. One figure with a PASSED / CAUTION verdict, whether dejittering
   was applied, each camera's timestamps vs a perfect clock, inter-camera timing,
   lost frames and things to be cautious about.
+- Output check. Re-opens the written videos and confirms frame count,
+  duration, frame rate and resolution match across cameras
+  (:func:`verify_synced_videos`).
 - Tiled review video. Composites all synchronised feeds into one labelled
   grid for quick visual confirmation.
 
@@ -373,6 +376,97 @@ def correct_frame_timestamps(t, min_duration_s: float = 3.0) -> Dict:
 #  SYNCHRONISATION
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def verify_synced_videos(
+    videos,
+    expected_frames: Optional[int] = None,
+    expected_fps: Optional[float] = None,
+    expected_resolution: Optional[Tuple[int, int]] = None,
+    duration_tol_s: float = 0.1,
+) -> Dict:
+    """Re-open synchronised videos and check they agree with each other.
+
+    Checks that frame count, duration, frame rate and resolution match across
+    cameras (and the expected values, when given). Run automatically at the end
+    of :func:`synchronize_videos_to_ideal_fps`; can also be called on an
+    existing ``synchronized_videos`` folder.
+
+    Parameters
+    ----------
+    videos : str | Path | dict
+        Folder of ``camera_<id>_synchronized.mp4`` files, or ``{cam_id: path}``.
+    expected_frames, expected_fps, expected_resolution : optional
+        Values every video should have.
+    duration_tol_s : float
+        Allowed spread in duration across cameras (s).
+
+    Returns
+    -------
+    dict
+        ``per_camera`` ({cam_id: frame_count, fps, duration, resolution,
+        matches_ideal}), ``checks`` ({frame_count_match, duration_match,
+        fps_match, resolution_match}), ``all_ok`` and ``problems`` (list of str).
+    """
+    if isinstance(videos, dict):
+        paths = {k: Path(v) for k, v in videos.items()}
+    else:
+        paths = {}
+        for p in sorted(Path(videos).glob("*.mp4")):
+            m = re.search(r"camera_(\d+)", p.name)
+            paths[int(m.group(1)) if m else p.stem] = p
+
+    per: Dict = {}
+    for cid, p in paths.items():
+        cap = cv2.VideoCapture(str(p))
+        if not cap.isOpened():
+            per[cid] = dict(frame_count=0, fps=0.0, duration=0.0, resolution=(0, 0),
+                            matches_ideal=False, opened=False)
+            continue
+        fc = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        fps = float(cap.get(cv2.CAP_PROP_FPS))
+        res = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+        cap.release()
+        per[cid] = dict(frame_count=fc, fps=fps, duration=fc / fps if fps > 0 else 0.0,
+                        resolution=res, opened=True,
+                        matches_ideal=expected_frames is None or fc == expected_frames)
+
+    def _fps_close(a, b):
+        return abs(a - b) <= 0.01 * max(b, 1e-9)
+
+    v = list(per.values())
+    fcs, fpss = [x["frame_count"] for x in v], [x["fps"] for x in v]
+    durs, ress = [x["duration"] for x in v], [x["resolution"] for x in v]
+    ref_fps = expected_fps if expected_fps is not None else (fpss[0] if fpss else 0.0)
+    checks = {
+        "frame_count_match": len(set(fcs)) <= 1 and all(x["matches_ideal"] for x in v),
+        "duration_match":    (max(durs) - min(durs)) < duration_tol_s if durs else False,
+        "fps_match":         all(_fps_close(f, ref_fps) for f in fpss),
+        "resolution_match":  len(set(ress)) <= 1 and (expected_resolution is None
+                                                      or all(r == tuple(expected_resolution) for r in ress)),
+    }
+
+    problems: List[str] = []
+    unopened = [str(c) for c, x in per.items() if not x["opened"]]
+    if unopened:
+        problems.append(f"Output video for camera {', '.join(unopened)} could not be opened")
+    if not v:
+        problems.append("No synchronised videos found")
+    if not checks["frame_count_match"]:
+        problems.append("Output videos have different frame counts: "
+                        + ", ".join(f"cam {c} {x['frame_count']}" for c, x in per.items())
+                        + (f" (expected {expected_frames})" if expected_frames is not None else ""))
+    if not checks["duration_match"] and v:
+        problems.append(f"Output video durations differ by {max(durs) - min(durs):.2f} s")
+    if not checks["fps_match"]:
+        problems.append("Output videos have different frame rates: "
+                        + ", ".join(f"cam {c} {x['fps']:.2f}" for c, x in per.items()))
+    if not checks["resolution_match"]:
+        problems.append("Output videos have different resolutions: "
+                        + ", ".join(f"cam {c} {x['resolution'][0]}×{x['resolution'][1]}"
+                                    for c, x in per.items()))
+
+    return {"per_camera": per, "checks": checks, "all_ok": not problems, "problems": problems}
+
+
 def synchronize_videos_to_ideal_fps(
     trial_folder: str,
     target_fps: float = 30.0,
@@ -417,7 +511,8 @@ def synchronize_videos_to_ideal_fps(
        *n* of every camera corresponds to the same ideal time point.
 
     6. **Verify & report** - Output videos are re-opened and their frame
-       counts are checked.  Timing-error statistics are returned so you can
+       count, duration, frame rate and resolution are checked
+       (:func:`verify_synced_videos`).  Timing-error statistics are returned so you can
        judge sync quality.
 
     Why align to an *ideal* clock rather than to cam 0?
@@ -639,30 +734,13 @@ def synchronize_videos_to_ideal_fps(
     )
 
     # -- 10. Verify output videos ----------------------------------------------
-    verification: Dict[int, Dict] = {}
-    all_match = True
-
-    for cam_id in camera_ids:
-        cap = cv2.VideoCapture(str(output_paths[cam_id]))
-        out_fc  = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        out_fps = cap.get(cv2.CAP_PROP_FPS)
-        out_w   = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        out_h   = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        cap.release()
-
-        ok = out_fc == num_ideal_frames
-        verification[cam_id] = {
-            "frame_count": out_fc,
-            "fps": out_fps,
-            "resolution": (out_w, out_h),
-            "matches_ideal": ok,
-        }
-
-        if not ok:
-            all_match = False
-
-    if not all_match:
-        log("  ⚠ Output videos have different frame counts")
+    output_check = verify_synced_videos(
+        output_paths, expected_frames=num_ideal_frames,
+        expected_fps=target_fps, expected_resolution=(width_out, height_out),
+    )
+    verification = output_check["per_camera"]
+    for msg in output_check["problems"]:
+        log(f"  ⚠ {msg}")
 
     log(f"  Videos saved to: {out_dir}")
 
@@ -682,6 +760,7 @@ def synchronize_videos_to_ideal_fps(
         "frame_mappings":      frame_maps,
         "sync_metrics":        sync_metrics,
         "verification":        verification,
+        "output_check":        output_check,
         "mapping_file":        str(npz_path),
         # timestamps used for synchronisation (corrected when the correction was applied)
         "timestamps_original": timestamps,
@@ -699,7 +778,8 @@ def synchronize_videos_to_ideal_fps(
 # One figure (sync_report.png): a PASSED / CAUTION verdict, whether dejittering was
 # applied, each camera's time between frames against a perfect clock (raw and
 # dejittered), the time between paired frames of each camera pair, lost frames, and
-# notes. CAUTION if dejittering failed or inter-camera timing is above 20 ms (median).
+# notes. CAUTION if dejittering failed, inter-camera timing is above 20 ms (median), or
+# the written videos don't match (frame count, duration, fps or resolution).
 
 # Pastel camera colours as (line, light) pairs; hues follow camera_check.CAM_COLORS.
 _CAM_PASTEL = [("#6F9FD8", "#C9DBF2"), ("#EE9D62", "#F8D6BD"), ("#5DB5A3", "#C3E5DD"),
@@ -810,11 +890,18 @@ def _summarise_sync(results: Dict) -> Dict:
         who = f"Camera {g[0]} runs" if len(g) == 1 else f"Cameras {', '.join(map(str, g))} run"
         cautions.append(f"{who} at {r:.2f} Hz, not {target:g} fps: about 1 frame in {n_every} is "
                         f"{'repeated' if r < target else 'skipped'}")
-    ver = results.get("verification") or {}
-    if ver and not all(v.get("matches_ideal", True) for v in ver.values()):
-        cautions.append("Output videos have different frame counts")
+    out_problems: List[str] = []
+    oc = results.get("output_check")
+    if oc is not None:
+        out_problems = list(oc.get("problems", []))
+    else:                                   # results saved before output_check existed
+        ver = results.get("verification") or {}
+        if ver and not all(v.get("matches_ideal", True) for v in ver.values()):
+            out_problems = ["Output videos have different frame counts"]
+    cautions += out_problems
 
-    caution = any(p["median"] > INTERCAM_MEDIAN_MS for p in pairs) or dejitter[0] == "warn"
+    caution = (any(p["median"] > INTERCAM_MEDIAN_MS for p in pairs) or dejitter[0] == "warn"
+               or bool(out_problems))
     verdict = "CAUTION" if caution else "PASSED"
     return dict(target=target, P=P, cams=cams, per=per, pairs=pairs, dejitter=dejitter,
                 cautions=cautions, verdict=verdict, used_corrected=used_corrected)

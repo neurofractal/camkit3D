@@ -26,8 +26,7 @@ _LAZY = {
     "plot_sync_summary_stats": "sync",
     "print_sync_summary": "sync",
     "vid_sync": "sync",
-    # Stage 2b – Sync QA
-    "VideoAnalyzer": "sync_qa",
+    "verify_synced_videos": "sync",
     # Stage 3 – 2D Pose Estimation
     "PoseProcessor": "pose2d",
     "PoseEstimationMetrics": "pose2d",
@@ -47,7 +46,7 @@ _LAZY = {
 }
 
 _SUBMODULES = {
-    "recorder", "sync", "sync_qa", "pose2d", "pose2d_hand", "pose2d_holistic", "pose3d",
+    "recorder", "sync", "pose2d", "pose2d_hand", "pose2d_holistic", "pose3d",
     "analysis", "viewer", "data_viewer", "skeletons", "camera_check",
 }
 

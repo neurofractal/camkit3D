@@ -13,11 +13,7 @@ def test_import_recorder():
 
 
 def test_import_sync():
-    from camkit3d.sync import synchronize_videos_to_ideal_fps, vid_sync
-
-
-def test_import_sync_qa():
-    from camkit3d.sync_qa import VideoAnalyzer
+    from camkit3d.sync import synchronize_videos_to_ideal_fps, vid_sync, verify_synced_videos
 
 
 def test_import_pose2d():
