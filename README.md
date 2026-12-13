@@ -30,7 +30,7 @@ CamKit3D is organised as five sequential stages. You can run the whole thing end
 | 3D pose | `camkit3d.pose3d` | Triangulate 2D keypoints into 3D world coordinates |
 | Analyse | `camkit3d.analysis` | Orient, plot, and animate the 3D skeleton data |
 
-Reconstructed poses can also be explored interactively in the browser with `camkit3d.viewer`.
+Reconstructed poses can also be played back in the browser with `camkit3d.quick_view`, or explored across many trials with `camkit3d.data_viewer`.
 
 ## Installation
 

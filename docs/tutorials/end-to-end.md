@@ -231,7 +231,7 @@ Re-expresses the pose in **upright, person-facing, floor-referenced** coordinate
 
 ```python
 from camkit3d.analysis import align_pose_to_standard_frame, interpolate_nans
-from camkit3d.viewer import viewer
+from camkit3d.quick_view import quick_view
 
 points_3d_aligned, R, orient = align_pose_to_standard_frame(points_3d)
 print('Aligned:', points_3d_aligned.shape)
@@ -272,15 +272,15 @@ plt.grid(alpha=0.3); plt.legend(); plt.show()
 
 *The shoulder→wrist distance plot, black (original) vs red (filled).*
 
-## Stage 6 · Interactive viewer — before & after interpolation
+## Stage 6 · Quick view — before & after interpolation
 
-Opens the camkit3D viewer for a visual QC pass.
+Opens `quick_view` for a visual QC pass.
 
-> **Note:** requires an interactive backend. Switch to `%matplotlib qt` first — the inline backend won't show the live viewer.
+> **Note:** opens in your web browser, so no matplotlib backend is needed. It also saves a standalone HTML file you can share.
 
 ```python
 # After interpolation (gaps filled)
-viewer(points_3d_filled, fps=FPS)
+quick_view(points_3d_filled, fps=FPS)
 ```
 
 ## Stage 7 · Render the 3D animation

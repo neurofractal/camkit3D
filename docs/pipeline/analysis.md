@@ -14,7 +14,7 @@ from camkit3d.analysis import (
     interpolate_nans,
     animate_3d_pose,
 )
-from camkit3d.viewer import viewer
+from camkit3d.quick_view import quick_view
 
 points_3d = np.load("data_3d/pose_3d.npy")
 pose = skeletons.load()  # mediapipe_pose by default
@@ -81,12 +81,14 @@ python -m camkit3d.data_viewer path_to_folder
 
 data_viewer can load either raw data, individual datasets (single folder) or a folders of many datasets (many folders).
 
-**Pose Viewer.** from `camkit3d.viewer`. Written in html.
+**Quick View.** From `camkit3d.quick_view`. A fast look at one 3D pose sequence: a standalone HTML file that plays the skeleton in the browser.
 
 ```python
-from camkit3d.viewer import viewer
-viewer(points_3d_filled, fps=30, output_path="pose_viewer.html")
+from camkit3d.quick_view import quick_view
+quick_view(points_3d_filled, fps=30, output_path="quick_view.html")
 ```
+
+`quick_view` was called `viewer` (`from camkit3d.viewer import viewer`) before. The old name still works but is deprecated, and will be removed in a future release.
 ![](../images/viewer.png)
 
 **Matplotlib Viewer.** `interactive_pose_viewer(...)` from `camkit3d.analysis`.

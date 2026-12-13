@@ -2,7 +2,7 @@
 
 Defines :class:`PoseDefinition`, the in-memory representation of a skeleton
 descriptor YAML (see ``skeletons/data/*.yaml``). This is the single source of
-truth for skeleton topology, so the recorder, pose2d, pose3d, viewer, and
+truth for skeleton topology, so the recorder, pose2d, pose3d, quick_view, and
 analysis modules all read landmark names, groups, and connections from one
 place rather than hard-coding them.
 
@@ -309,7 +309,7 @@ class PoseDefinition:
     def edges(self) -> List[Tuple[int, int]]:
         """Connections as a plain list of (start, end) tuples.
 
-        Drop-in replacement for the SKELETON_CONNECTIONS list in viewer.py.
+        Drop-in replacement for the SKELETON_CONNECTIONS list in quick_view.py.
         """
         return [(c.start, c.end) for c in self.connections]
 

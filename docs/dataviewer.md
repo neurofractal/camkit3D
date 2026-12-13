@@ -28,14 +28,16 @@ data_viewer can load either raw data, individual datasets (single folder) or a f
   </iframe>
 </div>
 
-### Pose Viewer
+### Quick View
 
-From `camkit3d.viewer`. Written in html.
+From `camkit3d.quick_view`. A fast look at one 3D pose sequence: a standalone HTML file that plays the skeleton in the browser.
 
 ```python
-from camkit3d.viewer import viewer
-viewer(points_3d_filled, fps=30, output_path="pose_viewer.html")
+from camkit3d.quick_view import quick_view
+quick_view(points_3d_filled, fps=30, output_path="quick_view.html")
 ```
+
+`quick_view` was called `viewer` (`from camkit3d.viewer import viewer`) before. The old name still works but is deprecated, and will be removed in a future release.
 
 ![](images/viewer.png)
 
