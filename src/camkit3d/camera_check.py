@@ -1,8 +1,7 @@
-"""Pre-recording check of a multi-camera setup for CamKit3D.
+"""Standardised check of a multi-camera setup for CamKit3D.
 
-Before a motion-capture session it is worth knowing whether the cameras, USB
-connections and computer can deliver what the pipeline assumes: identical
-cameras running at a steady, known frame rate, with no lost frames and with
+This standardised code checks whether the cameras, USB connections and computer 
+can deliver video running at a steady, known frame rate, with no lost frames and with
 timestamps precise enough to align the views. This module makes a short test
 recording at each of several resolutions with the real CamKit3D recorder.
 
