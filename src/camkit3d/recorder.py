@@ -1,22 +1,58 @@
 """Synchronized multi-camera video recorder for CamKit3D.
 
-Captures frame-locked video from multiple USB cameras for markerless 3D
-motion capture, built to record cleanly on standard hardware and to align
-precisely with neural data.
+Records video from several USB webcams at once for markerless 3D motion
+capture. The design emphasises time-locking so that webcam data can be
+aligned with wearable brain imaging (OPM-MEG, EEG), eye-tracking or 
+physiology. It also separates webcam connecting from recording, which is 
+useful for experiments with multiple trials.
 
 Key features:
 
-- Two-phase start/stop. Every camera is prepared (file and encoder opened)
-  first, then armed, so all streams begin and end within microseconds of 
-  each other rather than staggered by slow file setup.
-- Hardware synchronisation. Optional DataPixx digital triggers fire the
-  instant capture starts and stops, giving a shared t=0 with external
-  recordings such as OPM-MEG, EEG, eye-trackers, or physiology.
-- Drop-free capture. A threaded write queue decouples frame grabbing from
-  disk I/O, preventing periodic OS buffer flushes from stalling capture and
-  dropping frames.
-- Pure OpenCV with no FFmpeg dependency, and per-camera fallback logic for
-  robust connection across backends.
+- Staged workflow. ``connect_cameras()`` → ``preview_cameras()`` →
+  ``start_recording()`` / ``stop_recording()`` (once per trial) →
+  ``disconnect_cameras()``. The cameras keep running between trials.
+- Precise time-locking. Starting and stopping recording is split into 
+  opening/closing the files (slow), then all cameras are switched on 
+  or off together, within microseconds of each other. Every frame is 
+  timestamped on a steady clock the instant it arrives.
+- Hardware triggers. Optional DataPixx digital triggers are sent the moment
+  recording starts and stops, giving a shared t = 0 with external recordings.
+  The send times are logged on the same clock as the frames.
+- Easy connections. Each camera is opened independently, with a backend
+  fallback on Windows; a camera that fails is reported and the others carry
+  on.
+- No dropped frames from disk delays. A separate writer thread saves frames,
+  so pauses while the computer writes to disk never hold up capture.
+- Simple output. Each camera's video is written to its own ``.avi`` file as
+  MJPEG (Motion JPEG), with pure OpenCV and no FFmpeg dependency.
+- Adjustable settings. Choose the cameras (``camera_ids``), resolution
+  (``width``, ``height``), frame rate (``fps``), output folder
+  (``base_output_dir``) and DataPixx trigger (``use_datapixx``, ``trigger``).
+
+Quick-start::
+
+    from camkit3d.recorder import MultiCamRecorder
+
+    recorder = MultiCamRecorder(camera_ids=[0, 1, 2], width=1280, height=720, fps=30,
+                                base_output_dir="./recordings")
+
+    # Stage 1: connect to the webcams
+    recorder.connect_cameras()
+
+    # Stage 2: check the views (press q to close the window)
+    recorder.preview_cameras(duration=60)
+
+    # Stage 3: record a trial, and stop when you want (repeat for each trial)
+    recorder.start_recording("trial_01")
+    # ... run the trial ...
+    recorder.stop_recording()
+
+    recorder.start_recording("trial_02")
+    # ... run the trial ...
+    recorder.stop_recording()
+
+    # Stage 4: disconnect at the end (releases the cameras and the DataPixx)
+    recorder.disconnect_cameras()
 
 Author: Dr. Robert Seymour, OHBA, University of Oxford
 License: GNU General Public License v3, 2026
@@ -134,7 +170,7 @@ def _dpx_close():
 
 
 class CameraThread(threading.Thread):
-    """Thread for capturing frames from a single camera - ROBUST VERSION"""
+    """Thread for capturing frames from a single camera"""
     
     def __init__(self, camera_id: int, width: int = 1280, height: int = 720, fps: float = 30):
         super().__init__()
@@ -511,7 +547,7 @@ class CameraThread(threading.Thread):
         return None
     
     def stop(self):
-        """Stop the camera thread - ROBUST CLEANUP"""
+        """Stop the camera thread"""
         logger.info(f"Stopping camera {self.camera_id}...")
         
         # Signal thread to stop
@@ -526,7 +562,7 @@ class CameraThread(threading.Thread):
         if self._writer_thread and self._writer_thread.is_alive():
             self._writer_thread.join(timeout=3.0)
         
-        # Give capture thread time to finish gracefully
+        # Give capture thread time to finish the process
         time.sleep(0.2)
         
         # Clean up video writer (writer thread is already stopped)
@@ -555,7 +591,7 @@ class CameraThread(threading.Thread):
 
 class MultiCamRecorder:
     """
-    Multi-camera recorder with synchronized recording capability - ROBUST VERSION
+    Multi-camera recorder with synchronized recording capability
     
     Features:
     - Pure OpenCV (no FFmpeg dependency for recording)
@@ -875,7 +911,7 @@ class MultiCamRecorder:
             logger.error(f"Error in _save_metadata: {e}")
     
     def disconnect_cameras(self):
-        """Disconnect all cameras - ROBUST CLEANUP"""
+        """Disconnect all cameras"""
         logger.info("Disconnecting cameras...")
         
         # Stop recording if still active
