@@ -2,8 +2,8 @@
 
 For a fast look at a single result. Renders a reconstructed 3D pose sequence as
 an interactive, GPU-accelerated skeleton animation, with no matplotlib
-dependency. To explore many takes at once, with landmark traces over time, use
-:mod:`camkit3d.data_viewer` instead.
+dependency. To explore many trials at once, use :mod:`camkit3d.data_viewer` 
+instead.
 
 Formerly ``camkit3d.viewer.viewer()``; that name still works for now but is
 deprecated.
@@ -27,6 +27,11 @@ Usage:
 
 Author: Dr. Robert Seymour, OHBA, University of Oxford
 License: GNU General Public License v3, 2026
+
+AI assistance: the first version of this GUI was written without AI. It was
+then converted to HTML and Three.js with the help of Claude Opus 4.7, 4.8 and
+5.5 (Anthropic). The authors have inspected the code and take full
+responsibility for it.
 """
 
 import json
