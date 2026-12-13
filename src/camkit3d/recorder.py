@@ -290,6 +290,16 @@ class CameraThread(threading.Thread):
         start within microseconds of each other instead of being staggered by
         the (~100 ms) cost of opening each writer in sequence.
         """
+        # Reset the per-trial counters FIRST, before anything that can fail.
+        # If prepare fails, stop_recording() still finalizes this camera, and
+        # _save_metadata() would otherwise save the previous trial's timestamps
+        # into this trial's folder.
+        with self._lock:
+            self.frame_count = 0
+            self.timestamps = []
+            self.frame_timing = []
+            self.n_queue_full = 0
+
         if not self.is_connected:
             logger.error(f"Camera {self.camera_id} not connected")
             return False
@@ -320,17 +330,12 @@ class CameraThread(threading.Thread):
                     self.video_writer = None
                     return False
 
-                # Clear the write queue and reset counters
+                # Clear the write queue (counters were reset above)
                 while not self._write_queue.empty():
                     try:
                         self._write_queue.get_nowait()
                     except queue.Empty:
                         break
-
-                self.frame_count = 0
-                self.timestamps = []
-                self.frame_timing = []
-                self.n_queue_full = 0
 
                 # Start the dedicated writer thread. It will sit idle (the
                 # capture loop only enqueues frames once self.recording is True),
