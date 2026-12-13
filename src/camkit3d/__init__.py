@@ -27,6 +27,8 @@ _LAZY = {
     "print_sync_summary": "sync",
     "vid_sync": "sync",
     "verify_synced_videos": "sync",
+    # Stage 2b – Trigger time (after sync)
+    "correct_trial_time": "sync_to_trigger",
     # Stage 3 – 2D Pose Estimation
     "PoseProcessor": "pose2d",
     "PoseEstimationMetrics": "pose2d",
@@ -46,7 +48,7 @@ _LAZY = {
 }
 
 _SUBMODULES = {
-    "recorder", "sync", "pose2d", "pose2d_hand", "pose2d_holistic", "pose3d",
+    "recorder", "sync", "sync_to_trigger", "pose2d", "pose2d_hand", "pose2d_holistic", "pose3d",
     "analysis", "viewer", "data_viewer", "skeletons", "camera_check",
 }
 
