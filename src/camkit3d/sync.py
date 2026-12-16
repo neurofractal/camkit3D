@@ -191,28 +191,27 @@ def _number_frames_local(t: np.ndarray, side_s: float = 2.5, look_s: float = 4.0
     """Number the frames, skipping a number wherever a frame was really lost.
 
     At each long gap, compares the smallest delay a few seconds before and after:
-    a lasting rise of ~1 frame means a real loss.
+    a lasting rise of ~1 frame means a real loss. Losses are handled from first to
+    last, so everything before the one being placed is already correct and its
+    smallest delay is a safe zero for judging where the loss happened.
     """
     P = _robust_period(t)
     k = np.arange(len(t), dtype=float)
     d = np.diff(t)
-    med = np.median(d)
-    need, look = int(side_s / P), int(look_s / P)
+    need, look = int(side_s / P), int(max(look_s, 2.2 * beat_s) / P)
+    gaps = np.where(d > 1.5 * np.median(d))[0] + 1
+    gaps = gaps[(gaps >= need) & (len(t) - gaps >= need)]
     for _ in range(100):
         r = (t - t[0] - P * k) / P
-        best = None
-        for i in np.where(d > 1.5 * med)[0] + 1:
-            if i < need or len(t) - i < need:
-                continue
-            step = r[i:i + look].min() - r[max(0, i - look):i].min()
-            if step > 0.5 and (best is None or step > best[1]):     # frames can be lost, never gained
-                best = (i, step)
-        if best is None:
-            break
-        shift = int(round(best[1]))
-        r_floor = r - np.median([r[j:j + 30].min() for j in range(0, len(r) - 30, 30)]) if len(r) > 60 else r
-        c = _place_step(r_floor, d, best[0], shift, look)
-        k[c:] += shift
+        for i in gaps:
+            zero = r[max(0, i - look):i].min()
+            step = r[i:i + look].min() - zero
+            if step > 0.5:                                      # frames can be lost, never gained
+                break
+        else:
+            break                                               # no losses left
+        shift = max(1, int(step + 0.1))                         # 2+ only if lost back to back
+        k[_place_step(r - zero, d, i, shift, look):] += shift
     return k
 
 
