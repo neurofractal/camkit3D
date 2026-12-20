@@ -11,13 +11,12 @@ from camkit3d.pose2d import PoseProcessor
 
 processor = PoseProcessor(
     input_dir="recordings/trial_001/synchronized_videos",
-    output_dir="recordings/trial_001/mediapipe_output",
     model_complexity=2,          # 0 fastest … 2 most accurate
 )
 metrics = processor.process_all_videos(save_labeled_videos=True)
 ```
 
-**Outputs:** `data_2d/camera_*_keypoints.npy` (frames × 33 × 3) + labelled overlay videos. `metrics` reports per-camera detection rate and confidence.
+**Outputs:** in `recordings/trial_001/pose2d/mediapipe-pose/`: `data_2d/camera_*_keypoints.npy` (frames × 33 × 3), and labelled overlay videos in `qc/labeled_videos/`. Pass `output_dir` to write elsewhere. `metrics` reports per-camera detection rate and confidence.
 
 ## Clean the keypoints
 
@@ -30,7 +29,7 @@ from camkit3d.pose2d import (
     clean_face_points_directory,
 )
 
-data_2d = "recordings/trial_001/mediapipe_output/data_2d"
+data_2d = "recordings/trial_001/pose2d/mediapipe-pose/data_2d"
 
 # 1. Butterworth low-pass on x, y, z — removes jitter before triangulation amplifies it
 smooth_keypoints_directory(data_2d, cutoff_freq=4.0, sampling_freq=30.0)
@@ -47,3 +46,26 @@ clean_face_points_directory(data_2d, frame_width=1920, frame_height=1080)
 !!! tip "Smooth before you triangulate"
     See the [Smoothing Strategy](smoothing.md) page for why 2D smoothing
     before triangulation is the recommended default.
+
+## Overlay videos
+
+`overlay_style` sets how the labelled videos look. It takes the keyword arguments of `camkit3d.pose2d.draw_pose`: `line_color` (`"white"` or `"black"`), `conf_threshold`, `point_radius`, `face_point_radius`, `hand_point_radius` and `line_thickness`. Face and hand points are smaller than body points by default.
+
+```python
+processor = PoseProcessor(
+    input_dir="recordings/trial_001/synchronized_videos",
+    overlay_style={"line_color": "black"},
+)
+```
+
+## Backends
+
+The pose model is a *backend*, chosen with `PoseProcessor(backend="mediapipe")`. MediaPipe Pose is the default and, for now, the only one; `available_backends()` lists them.
+
+A backend is a small class that loads a model and turns one video frame into keypoints and confidence scores. It also names the skeleton those keypoints follow. Reading videos, drawing, saving and metrics are shared by all backends. To add one:
+
+1. Subclass `PoseBackend` from `src/camkit3d/pose2d/base.py`, which documents each method. `backends/mediapipe.py` is a complete example.
+2. Register it in `src/camkit3d/pose2d/registry.py`.
+3. Add a skeleton YAML if the model's landmarks need a new one.
+
+Each `_metadata.json` records the model that made the keypoints: `skeleton_id`, `skeleton_sha256`, `backend`, `backend_settings` and `backend_versions`. See [Data organisation](../data_organisation.md).

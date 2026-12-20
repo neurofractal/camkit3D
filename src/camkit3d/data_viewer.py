@@ -118,7 +118,7 @@ __all__ = ["data_viewer", "DataViewerSession", "find_3d_takes"]
 # recording trees quick.
 _SKIP_DIRS = {
     "__pycache__", "node_modules", "raw_videos", "synchronized_videos",
-    "labeled_videos", "data_2d",
+    "labeled_videos", "data_2d", "qc",
 }
 _FPS_KEYS = ("fps", "frame_rate", "target_fps", "sampling_rate")
 
@@ -309,7 +309,7 @@ _VIDEO_EXTS = (".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi")
 _SYNC_VIDEO_DIRS = ("synchronized_videos", "synchronised_videos")
 # Folders that hold other kinds of video and are not searched.
 _VIDEO_SKIP_DIRS = {"__pycache__", "node_modules", "raw_videos", "labeled_videos",
-                    "labelled_videos", "data_2d", "animations"}
+                    "labelled_videos", "data_2d", "animations", "qc"}
 _VIDEO_SEARCH_DEPTH = 3
 # Largest byte range sent per request. Capping it frees the connection quickly,
 # so several videos and the trial data can load side by side.

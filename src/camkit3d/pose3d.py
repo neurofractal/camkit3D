@@ -27,6 +27,7 @@ Author: Dr. Robert Seymour, OHBA, University of Oxford
 License: GNU General Public License v3, 2026
 """
 
+import hashlib
 import json
 import logging
 from dataclasses import dataclass
@@ -35,11 +36,15 @@ from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
+import yaml
 
 from camkit3d import skeletons as _skeletons
 from camkit3d.skeletons import PoseDefinition
 
 logger = logging.getLogger(__name__)
+
+# Folder inside each trial that holds all 3D output, one subfolder per 2D run.
+POSE3D_DIRNAME = "pose3d"
 
 
 @dataclass
@@ -230,8 +235,10 @@ class Pose3DProjector:
         Views whose weight falls below this are treated as non-contributing
         (numerical floor). The minimum-camera constraint still applies.
     skeleton : str or PoseDefinition, optional
-        Pose topology; defaults to MediaPipe Pose. Determines landmark count and
-        face/hand/body groupings.
+        Pose topology: landmark count and face/hand/body groupings. By default
+        it is the skeleton saved with the 2D data: ``skeleton.yaml`` beside
+        ``keypoints_dir``, else the ``skeleton_id`` in the ``_metadata.json``
+        files, else MediaPipe Pose.
 
     Attributes
     ----------
@@ -289,7 +296,7 @@ class Pose3DProjector:
 
         # Resolve the skeleton (landmark count and face/hand/body index groups).
         if skeleton is None:
-            self.skeleton = self._DEFAULT_SKELETON
+            self.skeleton = self._detect_skeleton()
         elif isinstance(skeleton, PoseDefinition):
             self.skeleton = skeleton
         else:
@@ -318,6 +325,42 @@ class Pose3DProjector:
         self._camera_names = sorted(self.cameras.keys() & self.keypoints_2d.keys())
 
     # ------------------------------------------------------------------ loading
+
+    def _detect_skeleton(self) -> PoseDefinition:
+        """Find the skeleton the 2D keypoints follow (see ``skeleton`` above)."""
+        metadata = {}
+        for path in sorted(self.keypoints_dir.glob("*_metadata.json")):
+            if not path.name.startswith("._"):  # macOS resource fork
+                metadata[path.name] = json.loads(path.read_text(encoding="utf-8"))
+
+        frozen = self.keypoints_dir.parent / "skeleton.yaml"
+        if frozen.is_file():
+            content = frozen.read_bytes()
+            sha256 = hashlib.sha256(content).hexdigest()
+            changed = [name for name, meta in metadata.items()
+                       if meta.get("skeleton_sha256", sha256) != sha256]
+            if changed:
+                logger.warning("%s is not the skeleton recorded in %s; using it anyway",
+                               frozen, ", ".join(changed))
+            skeleton = PoseDefinition.from_dict(yaml.safe_load(content))
+            logger.info("Skeleton: %s, from %s", skeleton.skeleton_id, frozen)
+            return skeleton
+
+        ids = {name: meta["skeleton_id"] for name, meta in metadata.items()
+               if "skeleton_id" in meta}
+        if len(set(ids.values())) > 1:
+            raise ValueError(
+                f"Cameras in {self.keypoints_dir} use different skeletons: {ids}. "
+                "Pass skeleton= to choose one."
+            )
+        if ids:
+            skeleton_id = next(iter(ids.values()))
+            logger.info("Skeleton: %s, from the keypoint metadata", skeleton_id)
+            return _skeletons.load(skeleton_id)
+
+        logger.info("Skeleton: %s (default; none saved with the keypoints)",
+                    self._DEFAULT_SKELETON.skeleton_id)
+        return self._DEFAULT_SKELETON
 
     def _load_calibration(self) -> Dict[str, CameraCalibration]:
         """Parse the TOML calibration into ``CameraCalibration`` objects."""
@@ -795,10 +838,26 @@ class Pose3DProjector:
 
     # -------------------------------------------------------------------- output
 
+    @property
+    def default_output_dir(self) -> Path:
+        """``<trial>/pose3d/<run>/``, named after the 2D run the keypoints came from.
+
+        For example ``trial/pose2d/mediapipe-pose/data_2d`` gives
+        ``trial/pose3d/mediapipe-pose``, so 3D results from different 2D runs sit
+        side by side. The older layout ``trial/mediapipe_output/data_2d`` gives
+        ``trial/pose3d/mediapipe_output``.
+        """
+        # absolute(), not resolve(), so that output stays beside a linked folder
+        run_dir = self.keypoints_dir.absolute().parent
+        trial_dir = run_dir.parent
+        if trial_dir.name == "pose2d":
+            trial_dir = trial_dir.parent
+        return trial_dir / POSE3D_DIRNAME / run_dir.name
+
     def save_3d_data(
         self,
         points_3d: np.ndarray,
-        output_path: str,
+        output_path: Optional[str] = None,
         metadata: Optional[Dict] = None,
     ) -> None:
         """Save 3D points (``.npy``) and a JSON sidecar of metadata.
@@ -806,11 +865,14 @@ class Pose3DProjector:
         Parameters
         ----------
         points_3d : ndarray, shape (n_frames, n_keypoints, 3)
-        output_path : str
-            Path stem; ``.npy`` and ``.json`` are written alongside.
+        output_path : str, optional
+            Path stem; ``.npy`` and ``.json`` are written alongside. Defaults to
+            ``pose_3d`` in :attr:`default_output_dir`.
         metadata : dict, optional
             Extra fields merged into the sidecar.
         """
+        if output_path is None:
+            output_path = self.default_output_dir / "pose_3d"
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -833,8 +895,16 @@ class Pose3DProjector:
             json.dump(meta, fh, indent=2)
         logger.info("Saved metadata to %s", output_path.with_suffix(".json"))
 
-    def save_metrics(self, metrics: Projection3DMetrics, output_path: str) -> None:
-        """Write the string form of ``metrics`` to ``output_path``."""
+    def save_metrics(
+        self, metrics: Projection3DMetrics, output_path: Optional[str] = None
+    ) -> None:
+        """Write the string form of ``metrics`` to ``output_path``.
+
+        Defaults to ``projection_metrics.txt`` in :attr:`default_output_dir`.
+        """
+        if output_path is None:
+            output_path = self.default_output_dir / "projection_metrics.txt"
+            output_path.parent.mkdir(parents=True, exist_ok=True)
         with open(output_path, "w") as fh:
             fh.write(str(metrics))
         logger.info("Saved metrics to %s", output_path)
@@ -860,7 +930,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Triangulate 2D keypoints to 3D.")
     parser.add_argument("calibration", help="Path to camera_calibration.toml")
     parser.add_argument("keypoints_dir", help="Directory of *_keypoints.npy")
-    parser.add_argument("output_dir", help="Directory for 3D outputs")
+    parser.add_argument("output_dir", nargs="?", default=None,
+                        help="Directory for 3D outputs (default: <trial>/pose3d/<run>)")
     parser.add_argument("--confidence-threshold", type=float, default=0.6)
     parser.add_argument("--reprojection-error-threshold", type=float, default=15.0)
     parser.add_argument("--no-soft-weighting", action="store_true",
@@ -870,8 +941,6 @@ if __name__ == "__main__":
     parser.add_argument("--nan-filter-threshold", type=float, default=10.0,
                         help="Post hoc reprojection-error threshold (px).")
     args = parser.parse_args()
-
-    Path(args.output_dir).mkdir(parents=True, exist_ok=True)
 
     projector = Pose3DProjector(
         calibration_path=args.calibration,
@@ -889,6 +958,8 @@ if __name__ == "__main__":
         error_threshold=args.nan_filter_threshold,
         per_keypoint=True,
     )
-    projector.save_3d_data(points_3d, str(Path(args.output_dir) / "pose_3d"))
-    projector.save_metrics(metrics, str(Path(args.output_dir) / "projection_metrics.txt"))
+    output_dir = Path(args.output_dir or projector.default_output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    projector.save_3d_data(points_3d, str(output_dir / "pose_3d"))
+    projector.save_metrics(metrics, str(output_dir / "projection_metrics.txt"))
     print(metrics)

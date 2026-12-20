@@ -23,12 +23,15 @@ trial_001/
 │   └── camera_0_timestamps.npy
 ├── synchronized_videos/            # Stage 2 output
 │   └── camera_0_synchronized.avi
-├── mediapipe_output/               # Stage 3 output
+├── pose2d/mediapipe-pose/          # Stage 3 output
+│   ├── skeleton.yaml
 │   ├── data_2d/
-│   │   └── camera_0_keypoints.npy
-│   └── labeled_videos/
-│       └── camera_0_labeled.mp4
-└── data_3d/                        # Stage 4 output
+│   │   └── camera_0_synchronized_keypoints.npy
+│   └── qc/
+│       ├── labeled_videos/
+│       │   └── camera_0_synchronized_labeled.mp4
+│       └── pose_estimation_summary.txt
+└── pose3d/mediapipe-pose/          # Stage 4 output
     ├── pose_3d.npy
     └── projection_metrics.txt
 ```

@@ -9,15 +9,16 @@ from camkit3d import Pose3DProjector
 
 projector = Pose3DProjector(
     calibration_path="camera_calibration.toml",
-    keypoints_dir="mediapipe_output/data_2d",
+    keypoints_dir="recordings/trial_001/pose2d/mediapipe-pose/data_2d",
     min_cameras_for_triangulation=2,
     confidence_threshold=0.3,
 )
 points_3d, metrics = projector.triangulate_all_frames()
-projector.save_3d_data(points_3d, "data_3d/pose_3d")
+projector.save_3d_data(points_3d)
+projector.save_metrics(metrics)
 ```
 
-**Outputs:** `pose_3d.npy` (shape: frames × 33 × 3 in mm) + projection metrics report.
+**Outputs:** `pose_3d.npy` (shape: frames × 33 × 3 in mm) + projection metrics report, in `<trial>/pose3d/mediapipe-pose/`. Pass a path to either save function to write elsewhere.
 
 !!! note "You need a calibration file"
     The TOML calibration file is required here. See

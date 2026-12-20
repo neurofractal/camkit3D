@@ -39,7 +39,7 @@ python scripts/run_pose_batch.py /path/to/recordings --model-complexity 0 --no-l
 ```
 
 For each trial it runs pose on all cameras (parallelised internally), saves
-labelled overlay videos and 2D keypoint files to `mediapipe_output/`, and
+labelled overlay videos and 2D keypoint files to `pose2d/mediapipe-pose/`, and
 applies a low-pass Butterworth filter to smooth the trajectories. A consolidated
 `batch_pose_summary.csv` is written to the root directory with per-camera
 detection rates, confidence stats, and any warnings.

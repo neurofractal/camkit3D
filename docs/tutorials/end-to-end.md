@@ -160,7 +160,7 @@ from camkit3d.pose2d import (
 )
 
 INPUT_VIDEO_DIR = SESSION_DIR / 'synchronized_videos'
-MP_OUTPUT_DIR   = SESSION_DIR / 'mediapipe_output'
+MP_OUTPUT_DIR   = SESSION_DIR / 'pose2d/mediapipe-pose'
 MP_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 processor = PoseProcessor(
@@ -198,7 +198,7 @@ print('2D keypoints cleaned')
 from camkit3d.pose3d import Pose3DProjector
 
 CALIBRATION_FILE = SESSION_DIR / 'camera_calibration.toml'
-OUTPUT_3D_DIR    = SESSION_DIR / 'data_3d'
+OUTPUT_3D_DIR    = SESSION_DIR / 'pose3d/mediapipe-pose'
 OUTPUT_3D_DIR.mkdir(parents=True, exist_ok=True)
 
 projector = Pose3DProjector(
@@ -349,7 +349,7 @@ def _build_grid(cam_frames, n_cols, n_rows, grid_w, grid_h):
 
 def combine_cameras_and_front_view(
     session_dir,
-    synced_folder_name='mediapipe_output/labeled_videos',
+    synced_folder_name='pose2d/mediapipe-pose/qc/labeled_videos',
     front_view_rel='animations/pose_front.mp4',
     out_name='animations/video_pose.mp4',
     camera_glob='camera_*_synchronized_labeled.mp4',

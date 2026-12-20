@@ -16,7 +16,7 @@ from camkit3d.analysis import (
 )
 from camkit3d.quick_view import quick_view
 
-points_3d = np.load("data_3d/pose_3d.npy")
+points_3d = np.load("pose3d/mediapipe-pose/pose_3d.npy")
 pose = skeletons.load()  # mediapipe_pose by default
 ```
 

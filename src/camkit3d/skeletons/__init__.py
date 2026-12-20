@@ -35,7 +35,7 @@ import yaml
 
 from .definition import PoseDefinition
 
-__all__ = ["load", "available", "to_json", "PoseDefinition"]
+__all__ = ["load", "available", "source_path", "to_json", "PoseDefinition"]
 
 # The skeleton used when load() is called with no argument.
 DEFAULT_SKELETON = "mediapipe_pose"
@@ -86,6 +86,25 @@ def load(skeleton_id: str = DEFAULT_SKELETON) -> PoseDefinition:
     return pose
 
 
+def source_path(skeleton_id: str = DEFAULT_SKELETON) -> Path:
+    """Return the descriptor file that :func:`load` reads for *skeleton_id*.
+
+    Raises
+    ------
+    FileNotFoundError
+        If no descriptor with that id exists. The message lists what's
+        available.
+    """
+    for ext in ("yaml", "yml"):
+        p = _DATA_DIR / f"{skeleton_id}.{ext}"
+        if p.is_file():
+            return p
+    raise FileNotFoundError(
+        f"no skeleton descriptor '{skeleton_id}' "
+        f"(available: {', '.join(available()) or 'none'})"
+    )
+
+
 def to_json(skeleton_id: str = DEFAULT_SKELETON, *, indent: int = 2) -> str:
     """Return a JSON string of the *raw* descriptor.
 
@@ -98,12 +117,5 @@ def to_json(skeleton_id: str = DEFAULT_SKELETON, *, indent: int = 2) -> str:
 # ── internal ────────────────────────────────────────────────────────
 def _read_descriptor(skeleton_id: str) -> Dict:
     """Read and YAML-parse a descriptor file, or raise FileNotFoundError."""
-    for ext in ("yaml", "yml"):
-        p = _DATA_DIR / f"{skeleton_id}.{ext}"
-        if p.is_file():
-            with p.open("r", encoding="utf-8") as fh:
-                return yaml.safe_load(fh)
-    raise FileNotFoundError(
-        f"no skeleton descriptor '{skeleton_id}' "
-        f"(available: {', '.join(available()) or 'none'})"
-    )
+    with source_path(skeleton_id).open("r", encoding="utf-8") as fh:
+        return yaml.safe_load(fh)

@@ -1,300 +1,83 @@
-"""2D pose estimation from synchronized multi-camera videos for CamKit3D.
+"""Process all cameras of a trial, and clean the resulting 2D keypoints.
 
-Runs MediaPipe Pose on each synchronised camera feed to extract 2D keypoints,
-render skeleton-overlay videos, and save keypoint arrays in a FreeMoCap-
-compatible layout ready for 3D triangulation.
-
-Key features:
-
-- Parallel per-camera inference. Each camera is processed in its own worker
-  process with a MediaPipe Pose instance, giving a roughly 2 to 3x
-  speedup on multi-camera trials while single-camera use pays little overhead.
-- Skeleton-driven topology. Landmark groups (face, hands, shoulders, arms,
-  legs, feet) are resolved from a single skeleton descriptor, so filtering
-  and drawing stay consistent and the module can be pointed at a different
-  skeleton without touching the logic.
-- Task-aware cleaning. Optional Butterworth trajectory smoothing, lower-body
-  removal for upper-body tasks, and edge-aware face-landmark cleaning cut
-  noise before triangulation, each touching only the landmarks it should.
-- Quality metrics. Per-camera detection rate and confidence statistics let
-  you spot weak views before they reach the 3D stage.
+:class:`PoseProcessor` finds the videos, runs one worker per camera
+(:mod:`camkit3d.pose2d.runner`) and writes the output folder. The cleaning
+functions work on keypoint arrays or on whole ``data_2d/`` folders.
 
 Author: Dr. Robert Seymour, OHBA, University of Oxford
 License: GNU General Public License v3, 2026
 """
 
-import cv2
-import mediapipe as mp
-import numpy as np
-from pathlib import Path
-from typing import Dict, List, Tuple, Optional, Union
-from dataclasses import dataclass
-import json
-from tqdm.auto import tqdm
+from __future__ import annotations
+
 import logging
-from scipy.signal import butter, filtfilt
-from scipy.interpolate import interp1d
 import multiprocessing as _mp
-from concurrent.futures import ProcessPoolExecutor, as_completed
 import os
+import re
+import threading
 import time
-import queue
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple, Union
+
+import cv2
+import numpy as np
+from scipy.interpolate import interp1d
+from scipy.signal import butter, filtfilt
+from tqdm.auto import tqdm
 
 from camkit3d import skeletons as _skeletons
-import threading
+
+from .base import POSE2D_DIRNAME
+from .drawing import draw_pose
+from .io import freeze_skeleton, save_keypoints
+from .registry import get_backend
+from .runner import PoseEstimationMetrics, process_video_worker
+from .smoothing import smooth_keypoints_butterworth
 
 # Module-level default skeleton. Hoisted here (not just on the class) so that
 # comprehensions inside the class body can reference it. Class-body scope is
 # not visible to comprehension/generator scopes, but module scope is.
 _SKELETON = _skeletons.load()  # mediapipe_pose
 
-# Configure logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
-
-
-@dataclass
-class PoseEstimationMetrics:
-    """Container for pose estimation quality metrics"""
-    camera_name: str
-    total_frames: int
-    frames_with_detection: int
-    detection_rate: float
-    avg_confidence: float
-    confidence_std: float
-    min_confidence: float
-    max_confidence: float
-    keypoints_per_frame: int
-    
-    def __str__(self):
-        return (
-            f"\n{'='*60}\n"
-            f"Pose Estimation Metrics - {self.camera_name}\n"
-            f"{'='*60}\n"
-            f"Total Frames:           {self.total_frames}\n"
-            f"Frames with Detection:  {self.frames_with_detection}\n"
-            f"Detection Rate:         {self.detection_rate:.2%}\n"
-            f"Average Confidence:     {self.avg_confidence:.4f}\n"
-            f"Confidence Std Dev:     {self.confidence_std:.4f}\n"
-            f"Min Confidence:         {self.min_confidence:.4f}\n"
-            f"Max Confidence:         {self.max_confidence:.4f}\n"
-            f"Keypoints per Frame:    {self.keypoints_per_frame}\n"
-            f"{'='*60}\n"
-        )
-
-
-# ── Worker function for multiprocessing ──────────────────────────────────────
-# Lives at module level so it can be pickled by multiprocessing.
-
-def _process_single_video_worker(
-    video_path: str,
-    labeled_videos_dir: str,
-    data_2d_dir: str,
-    save_labeled_video: bool,
-    draw_skeleton: bool,
-    min_detection_confidence: float,
-    min_tracking_confidence: float,
-    model_complexity: int,
-    enable_segmentation: bool,
-    smooth_landmarks: bool,
-    progress_queue=None,  # Queue for progress updates
-) -> Tuple[str, np.ndarray, PoseEstimationMetrics]:
-    """
-    Standalone worker that processes one video in its own process.
-    
-    Each worker creates its own MediaPipe Pose instance (they are not
-    picklable / thread-safe) so this is safe for multiprocessing.
-    """
-    video_path = Path(video_path)
-    labeled_videos_dir = Path(labeled_videos_dir)
-    data_2d_dir = Path(data_2d_dir)
-    camera_name = video_path.stem
-
-    # ── Create a fresh MediaPipe Pose per worker ──
-    mp_pose = mp.solutions.pose
-    mp_drawing = mp.solutions.drawing_utils
-    mp_drawing_styles = mp.solutions.drawing_styles
-
-    pose = mp_pose.Pose(
-        static_image_mode=False,
-        model_complexity=model_complexity,
-        enable_segmentation=enable_segmentation,
-        smooth_landmarks=smooth_landmarks,
-        min_detection_confidence=min_detection_confidence,
-        min_tracking_confidence=min_tracking_confidence,
-    )
-
-    # ── Open video ──
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        raise ValueError(f"Could not open video: {video_path}")
-
-    fps = int(cap.get(cv2.CAP_PROP_FPS))
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-
-    # ── Prepare video writer ──
-    video_writer = None
-    if save_labeled_video:
-        output_video_path = labeled_videos_dir / f"{camera_name}_labeled.mp4"
-        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        video_writer = cv2.VideoWriter(
-            str(output_video_path), fourcc, fps, (width, height)
-        )
-
-    # ── Pre-allocate arrays (avoids repeated list.append + final np.array copy) ──
-    n_landmarks = 33  # fixed by MediaPipe Pose (BlazePose); matches mediapipe_pose descriptor
-    keypoints_array = np.zeros((total_frames, n_landmarks, 3), dtype=np.float32)
-    confidences_list: List[float] = []
-    frames_with_detection = 0
-
-    # Progress tracking removed from worker - handled in main process
-    frame_idx = 0
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-
-        # Convert BGR→RGB; mark as non-writeable so MediaPipe can skip a copy
-        image_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        image_rgb.flags.writeable = False
-        results = pose.process(image_rgb)
-        image_rgb.flags.writeable = True
-
-        if results.pose_landmarks:
-            frames_with_detection += 1
-            landmarks = results.pose_landmarks.landmark
-
-            # Vectorised landmark extraction (avoids per-landmark Python loop)
-            xs = np.array([lm.x for lm in landmarks], dtype=np.float32) * width
-            ys = np.array([lm.y for lm in landmarks], dtype=np.float32) * height
-            vs = np.array([lm.visibility for lm in landmarks], dtype=np.float32)
-
-            keypoints_array[frame_idx, :, 0] = xs
-            keypoints_array[frame_idx, :, 1] = ys
-            keypoints_array[frame_idx, :, 2] = vs
-            confidences_list.extend(vs.tolist())
-
-            if draw_skeleton and video_writer:
-                mp_drawing.draw_landmarks(
-                    frame,
-                    results.pose_landmarks,
-                    mp_pose.POSE_CONNECTIONS,
-                    landmark_drawing_spec=mp_drawing_styles.get_default_pose_landmarks_style(),
-                )
-                cv2.putText(
-                    frame,
-                    f"Frame: {frame_idx} | Detection: YES",
-                    (10, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7,
-                    (0, 255, 0),
-                    2,
-                )
-        else:
-            if video_writer:
-                cv2.putText(
-                    frame,
-                    f"Frame: {frame_idx} | Detection: NO",
-                    (10, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7,
-                    (0, 0, 255),
-                    2,
-                )
-
-        if video_writer:
-            video_writer.write(frame)
-
-        frame_idx += 1
-        
-        # Report progress every 10 frames
-        if progress_queue and frame_idx % 10 == 0:
-            progress_queue.put((camera_name, frame_idx, total_frames))
-
-    cap.release()
-    if video_writer:
-        video_writer.release()
-    pose.close()
-
-    # Trim if video had fewer frames than reported
-    keypoints_array = keypoints_array[:frame_idx]
-
-    # ── Metrics ──
-    confidences = np.array(confidences_list, dtype=np.float32)
-    metrics = PoseEstimationMetrics(
-        camera_name=camera_name,
-        total_frames=frame_idx,
-        frames_with_detection=frames_with_detection,
-        detection_rate=frames_with_detection / frame_idx if frame_idx > 0 else 0,
-        avg_confidence=float(np.mean(confidences)) if len(confidences) > 0 else 0,
-        confidence_std=float(np.std(confidences)) if len(confidences) > 0 else 0,
-        min_confidence=float(np.min(confidences)) if len(confidences) > 0 else 0,
-        max_confidence=float(np.max(confidences)) if len(confidences) > 0 else 0,
-        keypoints_per_frame=n_landmarks,
-    )
-
-    # ── Save keypoints (npy + npz + json) ──
-    _save_keypoints(camera_name, keypoints_array, data_2d_dir)
-
-    return camera_name, keypoints_array, metrics
-
-
-def _save_keypoints(camera_name: str, keypoints: np.ndarray, data_2d_dir: Path):
-    """Save keypoints data in multiple formats (module-level for pickling)."""
-    data_2d_dir = Path(data_2d_dir)
-
-    npy_path = data_2d_dir / f"{camera_name}_keypoints.npy"
-    np.save(npy_path, keypoints)
-
-    npz_path = data_2d_dir / f"{camera_name}_keypoints.npz"
-    np.savez_compressed(
-        npz_path,
-        keypoints=keypoints,
-        landmark_names=PoseProcessor.MEDIAPIPE_LANDMARK_NAMES,
-    )
-
-    metadata = {
-        'camera_name': camera_name,
-        'n_frames': int(keypoints.shape[0]),
-        'n_landmarks': int(keypoints.shape[1]),
-        'landmark_names': PoseProcessor.MEDIAPIPE_LANDMARK_NAMES,
-        'data_format': 'n_frames x n_landmarks x 3 (x, y, confidence)',
-        'coordinate_system': 'pixel coordinates (top-left origin)',
-    }
-    json_path = data_2d_dir / f"{camera_name}_metadata.json"
-    with open(json_path, 'w') as f:
-        json.dump(metadata, f, indent=2)
 
 
 class PoseProcessor:
     """
-    Process synchronized videos with MediaPipe Pose estimation.
+    Estimate 2D pose in the synchronized videos of one trial.
     
     This class handles:
     - Loading synchronized videos from multiple cameras
-    - Running MediaPipe Pose on each frame
+    - Running the pose backend (MediaPipe Pose by default) on each frame
     - Extracting 2D keypoint coordinates and confidence scores
     - Generating labeled videos with skeleton overlay
     - Saving data in FreeMoCap-compatible format
     - Computing quality metrics
     
+    Output goes to ``<trial>/pose2d/<run>/`` unless ``output_dir`` is given::
+
+        skeleton.yaml                     frozen copy of the skeleton
+        data_2d/<camera>_keypoints.npy    (also .npz, and _metadata.json)
+        qc/pose_estimation_summary.txt
+        qc/labeled_videos/<camera>_labeled.mp4
+    
     Performance notes:
     - process_all_videos() runs cameras in parallel using multiprocessing
-    - Each worker gets its own MediaPipe Pose instance
+    - Each worker gets its own backend instance
     - On Apple Silicon (M3), expect ~2-3x speedup with 3+ cameras
     - For single-camera use, the overhead is minimal
     
     Attributes:
         input_dir (Path): Directory containing synchronized videos
         output_dir (Path): Directory for output files
-        mediapipe_keypoint_names (List[str]): Names of MediaPipe landmarks
+        data_2d_dir (Path): Keypoint files
+        qc_dir (Path): Quality-control files (summary, labeled videos)
+        labeled_videos_dir (Path): Labeled videos (created when they are saved)
         
     Example:
         >>> processor = PoseProcessor(
-        ...     input_dir="path/to/synchronized_videos",
-        ...     output_dir="path/to/output"
+        ...     input_dir="path/to/trial/synchronized_videos",
         ... )
         >>> metrics = processor.process_all_videos()
         >>> for metric in metrics.values():
@@ -332,49 +115,49 @@ class PoseProcessor:
                             | set(ARM_LANDMARKS) | set(HAND_LANDMARKS))
     REMOVE_LANDMARKS = sorted(set(HIP_LANDMARKS) | set(LEG_LANDMARKS) | set(FOOT_LANDMARKS))
 
-    # Skeleton connections for drawing (kept for reference / non-MediaPipe
-    # overlays; the labelled-video overlay below uses MediaPipe's own
-    # POSE_CONNECTIONS styling).
+    # Skeleton connections, as (start, end) landmark indices
     SKELETON_CONNECTIONS = SKELETON.edges
     
     def __init__(
         self,
         input_dir: str,
-        output_dir: str,
+        output_dir: Optional[str] = None,
         min_detection_confidence: float = 0.5,
         min_tracking_confidence: float = 0.5,
         model_complexity: int = 2,
         enable_segmentation: bool = False,
         smooth_landmarks: bool = True,
         max_workers: Optional[int] = None,
+        backend: str = "mediapipe",
+        backend_settings: Optional[dict] = None,
+        overlay_style: Optional[dict] = None,
+        run_name: Optional[str] = None,
     ):
         """
-        Initialize the MediaPipe Pose Processor.
+        Initialize the pose processor.
         
         Args:
             input_dir: Path to directory containing synchronized videos
-            output_dir: Path to directory for output files
-            min_detection_confidence: Minimum confidence for detection (0.0-1.0)
-            min_tracking_confidence: Minimum confidence for tracking (0.0-1.0)
-            model_complexity: Model complexity (0, 1, or 2, higher = more accurate)
-            enable_segmentation: Whether to generate segmentation mask
-            smooth_landmarks: Whether to apply temporal smoothing
+            output_dir: Path to directory for output files. Defaults to
+                        <trial>/pose2d/<run_name>, where <trial> is the parent
+                        of input_dir.
+            min_detection_confidence: MediaPipe: minimum confidence for detection (0.0-1.0)
+            min_tracking_confidence: MediaPipe: minimum confidence for tracking (0.0-1.0)
+            model_complexity: MediaPipe: model complexity (0, 1, or 2, higher = more accurate)
+            enable_segmentation: MediaPipe: whether to generate segmentation mask
+            smooth_landmarks: MediaPipe: whether to apply temporal smoothing
             max_workers: Max parallel camera workers. Defaults to min(n_cameras, cpu_count).
                          Set to 1 to disable parallelism.
+            backend: Pose model to use; see camkit3d.pose2d.available_backends().
+            backend_settings: Settings for the backend. For MediaPipe they take
+                              precedence over the MediaPipe arguments above.
+            overlay_style: Keyword arguments for camkit3d.pose2d.draw_pose, e.g.
+                           {"line_color": "black"}.
+            run_name: Output subfolder under <trial>/pose2d/ (lowercase letters,
+                      digits and hyphens). Defaults to the backend's own name,
+                      e.g. "mediapipe-pose". Not used when output_dir is given.
         """
-        self.input_dir = Path(input_dir)
-        self.output_dir = Path(output_dir)
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        
-        # Create output subdirectories
-        self.labeled_videos_dir = self.output_dir / "labeled_videos"
-        self.labeled_videos_dir.mkdir(exist_ok=True)
-        
-        self.data_2d_dir = self.output_dir / "data_2d"
-        self.data_2d_dir.mkdir(exist_ok=True)
-        
-        # Store config for spawning workers (don't create Pose here;
-        # it can't be pickled and each process needs its own instance)
+        # Legacy MediaPipe settings, also used by the ``pose`` property
         self._pose_config = dict(
             min_detection_confidence=min_detection_confidence,
             min_tracking_confidence=min_tracking_confidence,
@@ -382,31 +165,81 @@ class PoseProcessor:
             enable_segmentation=enable_segmentation,
             smooth_landmarks=smooth_landmarks,
         )
-        
-        # For the single-video convenience path we still keep a lazy instance
-        self._pose: Optional[mp.solutions.pose.Pose] = None
-        self.mp_pose = mp.solutions.pose
-        self.mp_drawing = mp.solutions.drawing_utils
-        self.mp_drawing_styles = mp.solutions.drawing_styles
+        self._pose = None
+        if backend == "mediapipe":
+            self._pose_config.update(backend_settings or {})
+            backend_settings = self._pose_config
 
+        # This instance only describes the backend. Workers get its name and
+        # settings and load the model themselves, as models can't be pickled.
+        self._backend = get_backend(backend, **(backend_settings or {}))
+        self.backend = backend
+        self.backend_settings = self._backend.settings
+
+        # Draw on a blank image, so a typo in the style fails here and not in a worker
+        self.overlay_style = dict(overlay_style or {})
+        n_landmarks = self._backend.skeleton.num_landmarks
+        draw_pose(np.zeros((8, 8, 3), np.uint8), np.zeros((n_landmarks, 3)),
+                  self._backend.skeleton, **self.overlay_style)
+
+        self.input_dir = Path(input_dir)
+        if output_dir is None:
+            run_name = run_name or self._backend.default_run_name
+            if not re.fullmatch(r"[a-z0-9-]+", run_name):
+                raise ValueError(
+                    f"run_name may only contain lowercase letters, digits and hyphens, "
+                    f"got {run_name!r}"
+                )
+            # absolute(), not resolve(): if synchronized_videos/ is a link, the output
+            # belongs beside the link, not beside the folder it points to.
+            output_dir = self.input_dir.absolute().parent / POSE2D_DIRNAME / run_name
+        self.output_dir = Path(output_dir)
+        
+        self.data_2d_dir = self.output_dir / "data_2d"
+        self.data_2d_dir.mkdir(parents=True, exist_ok=True)
+        self.qc_dir = self.output_dir / "qc"
+        self.qc_dir.mkdir(exist_ok=True)
+        self.labeled_videos_dir = self.qc_dir / "labeled_videos"  # created when needed
+        
         # Parallelism settings
         self.max_workers = max_workers
         
         logger.info(f"PoseProcessor initialized")
         logger.info(f"Input directory: {self.input_dir}")
         logger.info(f"Output directory: {self.output_dir}")
-        logger.info(f"Model complexity: {model_complexity}")
+        logger.info(f"Backend: {self.backend} {self.backend_settings}")
 
     @property
     def pose(self):
-        """Lazy-init a Pose instance for single-video / non-parallel use."""
+        """MediaPipe Pose instance, created on first use (kept for older code)."""
         if self._pose is None:
-            self._pose = self.mp_pose.Pose(
+            import mediapipe as mp
+            self._pose = mp.solutions.pose.Pose(
                 static_image_mode=False,
                 **self._pose_config,
             )
         return self._pose
-        
+
+    def _prepare_output(self, save_labeled_videos: bool) -> None:
+        """Freeze the skeleton and create the folders the workers write to."""
+        freeze_skeleton(self._backend.skeleton_id, self.output_dir)
+        if save_labeled_videos:
+            self.labeled_videos_dir.mkdir(exist_ok=True)
+
+    def _worker_kwargs(self, video_path: Path, save_labeled_video: bool,
+                       draw_skeleton: bool = True) -> dict:
+        """Arguments for process_video_worker (all picklable)."""
+        return dict(
+            video_path=str(video_path),
+            labeled_videos_dir=str(self.labeled_videos_dir),
+            data_2d_dir=str(self.data_2d_dir),
+            save_labeled_video=save_labeled_video,
+            draw_skeleton=draw_skeleton,
+            backend_name=self.backend,
+            backend_settings=self.backend_settings,
+            overlay_style=self.overlay_style,
+        )
+
     def get_video_files(self) -> List[Path]:
         """
         Get all video files from the input directory.
@@ -432,7 +265,7 @@ class PoseProcessor:
         draw_skeleton: bool = True
     ) -> Tuple[np.ndarray, PoseEstimationMetrics]:
         """
-        Process a single video file with MediaPipe Pose (in-process).
+        Process a single video file (in-process).
         
         For parallel multi-camera processing, prefer process_all_videos().
         
@@ -446,13 +279,9 @@ class PoseProcessor:
             - keypoints_array: shape (n_frames, n_keypoints, 3) [x, y, confidence]
             - metrics: PoseEstimationMetrics object
         """
-        camera_name, keypoints, metrics = _process_single_video_worker(
-            video_path=str(video_path),
-            labeled_videos_dir=str(self.labeled_videos_dir),
-            data_2d_dir=str(self.data_2d_dir),
-            save_labeled_video=save_labeled_video,
-            draw_skeleton=draw_skeleton,
-            **self._pose_config,
+        self._prepare_output(save_labeled_video)
+        _, keypoints, metrics = process_video_worker(
+            **self._worker_kwargs(video_path, save_labeled_video, draw_skeleton)
         )
         return keypoints, metrics
     
@@ -464,7 +293,7 @@ class PoseProcessor:
         Process all videos in the input directory, in parallel.
         
         Each camera is processed in its own subprocess with its own
-        MediaPipe Pose instance.  On an M3 MacBook Air with 3 cameras
+        backend instance.  On an M3 MacBook Air with 3 cameras
         this typically gives a ~2-3x wall-clock speedup.
         
         Args:
@@ -479,11 +308,15 @@ class PoseProcessor:
             logger.warning("No video files found!")
             return {}
 
+        self._prepare_output(save_labeled_videos)
+
         n_videos = len(video_files)
         # Default: one worker per camera, capped at CPU count
         n_workers = self.max_workers or min(n_videos, os.cpu_count() or 1)
         # Don't spawn more workers than videos
         n_workers = min(n_workers, n_videos)
+        if not self._backend.parallel_safe:
+            n_workers = 1
 
         all_metrics: Dict[str, PoseEstimationMetrics] = {}
         all_keypoints: Dict[str, np.ndarray] = {}
@@ -495,13 +328,8 @@ class PoseProcessor:
             logger.info(f"Processing {n_videos} video(s) sequentially")
             pbar = tqdm(total=n_videos, desc="Processing videos", unit="video")
             for video_path in video_files:
-                camera_name, keypoints, metrics = _process_single_video_worker(
-                    video_path=str(video_path),
-                    labeled_videos_dir=str(self.labeled_videos_dir),
-                    data_2d_dir=str(self.data_2d_dir),
-                    save_labeled_video=save_labeled_videos,
-                    draw_skeleton=True,
-                    **self._pose_config,
+                camera_name, keypoints, metrics = process_video_worker(
+                    **self._worker_kwargs(video_path, save_labeled_videos)
                 )
                 all_metrics[camera_name] = metrics
                 all_keypoints[camera_name] = keypoints
@@ -568,14 +396,9 @@ class PoseProcessor:
                 future_to_cam = {}
                 for video_path in video_files:
                     fut = executor.submit(
-                        _process_single_video_worker,
-                        video_path=str(video_path),
-                        labeled_videos_dir=str(self.labeled_videos_dir),
-                        data_2d_dir=str(self.data_2d_dir),
-                        save_labeled_video=save_labeled_videos,
-                        draw_skeleton=True,
+                        process_video_worker,
                         progress_queue=progress_queue,
-                        **self._pose_config,
+                        **self._worker_kwargs(video_path, save_labeled_videos),
                     )
                     future_to_cam[fut] = video_path.stem
 
@@ -628,7 +451,8 @@ class PoseProcessor:
             camera_name: Name of the camera
             keypoints: Keypoint array (n_frames, n_landmarks, 3)
         """
-        _save_keypoints(camera_name, keypoints, self.data_2d_dir)
+        save_keypoints(camera_name, keypoints, self.data_2d_dir,
+                       self._backend.skeleton, self._backend.info())
     
     def _save_summary(self, metrics_dict: Dict[str, PoseEstimationMetrics]):
         """
@@ -637,10 +461,10 @@ class PoseProcessor:
         Args:
             metrics_dict: Dictionary of camera names to metrics
         """
-        summary_path = self.output_dir / "pose_estimation_summary.txt"
+        summary_path = self.qc_dir / "pose_estimation_summary.txt"
         
         with open(summary_path, 'w') as f:
-            f.write("MEDIAPIPE POSE ESTIMATION SUMMARY\n")
+            f.write(f"{self.backend.upper()} POSE ESTIMATION SUMMARY\n")
             f.write("=" * 70 + "\n\n")
             
             for camera_name, metrics in metrics_dict.items():
@@ -669,147 +493,10 @@ class PoseProcessor:
         interpolate_nans: bool = True,
         restore_nans: bool = True
     ) -> np.ndarray:
-        """
-        Apply Butterworth low-pass filter to keypoint trajectories.
-        
-        This method smooths keypoint data while properly handling NaN values.
-        The filter is applied using zero-phase filtering (filtfilt) to avoid
-        temporal phase shifts.
-        
-        Args:
-            keypoints: Array of shape (n_frames, n_keypoints, 3) containing
-                      [x, y, confidence/visibility] for each keypoint
-            cutoff_freq: Cutoff frequency in Hz (default: 2.0 Hz)
-                        Lower values = more smoothing
-                        Typical range: 1-10 Hz
-            sampling_freq: Sampling frequency (frame rate) in Hz (default: 30.0)
-            order: Filter order (default: 4)
-                  Higher order = sharper cutoff but potential instability
-                  Typical range: 2-6
-            interpolate_nans: Whether to interpolate NaN values before filtering
-                            (default: True)
-            restore_nans: Whether to restore original NaN positions after filtering
-                         (default: True)
-        
-        Returns:
-            Smoothed keypoints array of same shape as input
-            
-        Example:
-            >>> keypoints = np.load('data_2d/camera_0_keypoints.npy')
-            >>> smoothed = processor.smooth_keypoints_butterworth(
-            ...     keypoints,
-            ...     cutoff_freq=2.0,
-            ...     sampling_freq=30.0,
-            ...     order=4
-            ... )
-            >>> np.save('data_2d/camera_0_keypoints_smoothed.npy', smoothed)
-        
-        Notes:
-            - NaN handling strategy:
-              1. Detect NaN positions
-              2. Interpolate NaNs (if interpolate_nans=True)
-              3. Apply Butterworth filter
-              4. Restore original NaNs (if restore_nans=True)
-            
-            - Confidence/visibility channel (index 2) is NOT filtered
-            
-            - Edge effects: The filtfilt function uses padding to minimize
-              edge effects, but first/last few frames may still show artifacts
-            
-            - Nyquist frequency: cutoff_freq must be < sampling_freq/2
-        """
-        logger.info(f"Applying Butterworth filter (cutoff={cutoff_freq}Hz, order={order})")
-        
-        # Validate inputs
-        if keypoints.ndim != 3:
-            raise ValueError(f"Expected 3D array (n_frames, n_keypoints, 3), got shape {keypoints.shape}")
-        
-        if cutoff_freq >= sampling_freq / 2:
-            raise ValueError(
-                f"Cutoff frequency ({cutoff_freq} Hz) must be less than "
-                f"Nyquist frequency ({sampling_freq/2} Hz)"
-            )
-        
-        n_frames, n_keypoints, n_dims = keypoints.shape
-        
-        # Design Butterworth filter
-        nyquist = sampling_freq / 2.0
-        normal_cutoff = cutoff_freq / nyquist
-        b, a = butter(order, normal_cutoff, btype='low', analog=False)
-        
-        # Initialize output array
-        smoothed = keypoints.copy()
-        
-        # Only filter x, y coordinates (not confidence channel)
-        dims_to_filter = 2  # x and y only
-        
-        # Track statistics
-        n_interpolated = 0
-        n_skipped = 0
-        
-        # Process each keypoint independently
-        for kp_idx in range(n_keypoints):
-            for dim in range(dims_to_filter):
-                signal = keypoints[:, kp_idx, dim].copy()
-                
-                nan_mask = np.isnan(signal)
-                n_nans = nan_mask.sum()
-                
-                if n_nans == n_frames:
-                    n_skipped += 1
-                    continue
-                
-                min_points = max(2 * order + 1, 10)
-                if n_frames - n_nans < min_points:
-                    logger.warning(
-                        f"Keypoint {kp_idx}, dim {dim}: Too few valid points "
-                        f"({n_frames - n_nans}/{min_points} required). Skipping."
-                    )
-                    n_skipped += 1
-                    continue
-                
-                if n_nans > 0:
-                    if interpolate_nans:
-                        valid_indices = np.where(~nan_mask)[0]
-                        valid_values = signal[~nan_mask]
-                        
-                        interp_func = interp1d(
-                            valid_indices,
-                            valid_values,
-                            kind='linear',
-                            bounds_error=False,
-                            fill_value=(valid_values[0], valid_values[-1])
-                        )
-                        
-                        signal_interp = interp_func(np.arange(n_frames))
-                        n_interpolated += n_nans
-                    else:
-                        n_skipped += 1
-                        continue
-                else:
-                    signal_interp = signal
-                
-                try:
-                    signal_filtered = filtfilt(b, a, signal_interp)
-                except Exception as e:
-                    logger.error(
-                        f"Filtering failed for keypoint {kp_idx}, dim {dim}: {e}"
-                    )
-                    n_skipped += 1
-                    continue
-                
-                if restore_nans and n_nans > 0:
-                    signal_filtered[nan_mask] = np.nan
-                
-                smoothed[:, kp_idx, dim] = signal_filtered
-        
-        logger.info(f"Filtering complete:")
-        logger.info(f"  - Total signals processed: {n_keypoints * dims_to_filter}")
-        logger.info(f"  - Signals skipped: {n_skipped}")
-        if interpolate_nans:
-            logger.info(f"  - NaN values interpolated: {n_interpolated}")
-        
-        return smoothed
+        """Same as :func:`camkit3d.pose2d.smooth_keypoints_butterworth`."""
+        return smooth_keypoints_butterworth(
+            keypoints, cutoff_freq, sampling_freq, order, interpolate_nans, restore_nans
+        )
 
     @staticmethod
     def detect_face_at_edge(
@@ -950,7 +637,7 @@ class PoseProcessor:
 
         # Restrict any action to face landmarks only
         face_mask_only = face_edge_mask.copy()
-        for i in range(33):
+        for i in range(face_mask_only.shape[1]):
             if i not in PoseProcessor.FACE_LANDMARKS:
                 face_mask_only[:, i] = False
 
@@ -973,8 +660,8 @@ class PoseProcessor:
         return cleaned, face_edge_mask
 
     def __del__(self):
-        """Cleanup MediaPipe resources."""
-        if hasattr(self, '_pose') and self._pose is not None:
+        """Close the MediaPipe instance, if the ``pose`` property created one."""
+        if getattr(self, '_pose', None) is not None:
             self._pose.close()
 
 
@@ -1247,34 +934,3 @@ def clean_face_points_directory(
     logger.info("="*70)
 
     return cleaned_dict
-
-
-# Example usage
-if __name__ == "__main__":
-    INPUT_DIR = "/Users/robertseymour/Documents/recordings/2026-02-06_14-54-43/synchronized_videos"
-    OUTPUT_DIR = "/Users/robertseymour/Documents/recordings/2026-02-06_14-54-43/mediapipe_output"
-    
-    processor = PoseProcessor(
-        input_dir=INPUT_DIR,
-        output_dir=OUTPUT_DIR,
-        min_detection_confidence=0.5,
-        min_tracking_confidence=0.5,
-        model_complexity=2,
-        # max_workers=None → auto (one per camera, capped at cpu_count)
-        # max_workers=1   → sequential (same behaviour as before)
-    )
-    
-    print("\nProcessing all synchronized videos with MediaPipe Pose...\n")
-    metrics = processor.process_all_videos(save_labeled_videos=True)
-    
-    print("\n" + "="*70)
-    print("PROCESSING COMPLETE!")
-    print("="*70 + "\n")
-    
-    # for camera_name, metric in metrics.items():
-    #     print(metric)
-    
-    print(f"\nOutput files saved to: {OUTPUT_DIR}")
-    print(f"  - Labeled videos: {OUTPUT_DIR}/labeled_videos/")
-    print(f"  - 2D keypoint data: {OUTPUT_DIR}/data_2d/")
-    print(f"  - Summary report: {OUTPUT_DIR}/pose_estimation_summary.txt")

@@ -3,7 +3,7 @@
 Batch 2D Pose Estimation Runner
 ================================
 Discovers all subfolders under a root directory that contain a video
-subfolder (default: 'synchronized_videos/'), then runs MediaPipe 2D
+subfolder (default: 'synchronized_videos/'), then runs 2D
 pose estimation on each folder and applies Butterworth low-pass
 smoothing to the resulting keypoints.
 
@@ -11,7 +11,8 @@ What this script does
 ---------------------
   1. Scans a root directory for subfolders matching the expected layout
   2. For each valid folder:
-     a) Runs MediaPipe Pose on every video in synchronized_videos/
+     a) Runs the pose backend (default: MediaPipe Pose) on every video in
+        synchronized_videos/
         (cameras are processed in parallel via multiprocessing)
      b) Saves labeled overlay videos + raw 2D keypoint .npy files
      c) Applies a 4th-order Butterworth low-pass filter (default 4 Hz)
@@ -40,19 +41,22 @@ Expected subfolder structure
 Output structure (created per folder)
 -------------------------------------
     <subfolder>/
-        mediapipe_output/
-            labeled_videos/
-                camera_0_synchronized_labeled.mp4
-                ...
+        pose2d/mediapipe-pose/
+            skeleton.yaml                                 ← frozen skeleton
             data_2d/
                 camera_0_synchronized_keypoints.npy    ← smoothed
-                camera_0_synchronized_keypoints.npz
+                camera_0_synchronized_keypoints.npz    ← as estimated
                 camera_0_synchronized_metadata.json
                 ...
-            pose_estimation_summary.txt
+            qc/
+                pose_estimation_summary.txt
+                labeled_videos/
+                    camera_0_synchronized_labeled.mp4
+                    ...
 
 Options
 -------
+    --backend            Pose model [default: mediapipe]
     --model-complexity   0 (lite/fast), 1 (full/balanced), 2 (heavy/accurate) [default: 2]
     --det-conf           Min detection confidence 0.0-1.0 [default: 0.5]
     --track-conf         Min tracking confidence 0.0-1.0  [default: 0.5]
@@ -61,13 +65,18 @@ Options
     --sampling-freq      Video frame rate in Hz             [default: 30.0]
     --no-smooth          Skip Butterworth smoothing
     --no-labeled-video   Skip generating labeled overlay videos (faster)
+    --overlay-lines      Skeleton line colour on the overlay videos: white or black
+                         [default: white]
     --workers            Max folders to process in parallel [default: 1]
                          NOTE: each folder already parallelises across cameras
                          internally via multiprocessing, so keep this low (1-2)
                          unless you have many CPU cores and few cameras.
     --cam-workers        Max parallel cameras WITHIN a folder [default: auto]
     --video-subdir       Name of video subfolder [default: synchronized_videos]
-    --output-subdir      Name of output subfolder [default: mediapipe_output]
+    --output-subdir      Output folder, relative to each recording folder
+                         [default: pose2d/<run name of the backend>, i.e.
+                         pose2d/mediapipe-pose]. Use mediapipe_output for the
+                         older location.
     --pattern            Glob pattern for subfolder names [default: *]
     --verbose            Show camkit3d.pose2d's own logging + tqdm (off by default)
 
@@ -125,7 +134,13 @@ except ImportError:
     print("[warn] 'rich' not installed — pip install rich for the nice display.\n")
 
 try:
-    from camkit3d.pose2d import PoseProcessor
+    from camkit3d.pose2d import (
+        PoseProcessor,
+        available_backends,
+        get_backend,
+        smooth_keypoints_butterworth,
+    )
+    from camkit3d.pose2d.base import POSE2D_DIRNAME
 except ImportError as e:
     sys.exit(
         f"[error] Could not import camkit3d.pose2d: {e}\n"
@@ -331,10 +346,12 @@ def process_folder(
     cutoff_freq: float,
     sampling_freq: float,
     filter_order: int,
+    backend: str = "mediapipe",
+    overlay_style: Optional[dict] = None,
 ) -> FolderResult:
     """
     End-to-end processing for one folder:
-      1. MediaPipe pose estimation (parallel across cameras)
+      1. Pose estimation (parallel across cameras)
       2. Butterworth smoothing of all keypoints
     """
     result = FolderResult(folder=folder, n_cameras=status.n_cameras)
@@ -355,6 +372,8 @@ def process_folder(
             model_complexity=model_complexity,
             smooth_landmarks=smooth_landmarks,
             max_workers=cam_workers,
+            backend=backend,
+            overlay_style=overlay_style,
         )
 
         metrics_all = processor.process_all_videos(save_labeled_videos=save_labeled_videos)
@@ -393,11 +412,10 @@ def process_folder(
             if not keypoint_files:
                 result.warnings.append("No keypoint .npy files found for smoothing")
             else:
-                smoother = PoseProcessor(input_dir=".", output_dir=".")
                 for kp_file in keypoint_files:
                     keypoints = np.load(kp_file)
                     try:
-                        smoothed = smoother.smooth_keypoints_butterworth(
+                        smoothed = smooth_keypoints_butterworth(
                             keypoints,
                             cutoff_freq=cutoff_freq,
                             sampling_freq=sampling_freq,
@@ -673,11 +691,16 @@ def run_batch(
     filter_order: int = 4,
     n_workers: int = 1,
     video_subdir: str = "synchronized_videos",
-    output_subdir: str = "mediapipe_output",
+    output_subdir: Optional[str] = None,
     pattern: str = "*",
     verbose: bool = False,
+    backend: str = "mediapipe",
+    overlay_style: Optional[dict] = None,
 ):
     """Discover folders, process them, write summary CSV."""
+
+    if output_subdir is None:
+        output_subdir = f"{POSE2D_DIRNAME}/{get_backend(backend).default_run_name}"
 
     # ── Suppress inner noise unless verbose ────────────────────────────────
     if not verbose:
@@ -755,7 +778,7 @@ def run_batch(
 
     # ── Launch workers ─────────────────────────────────────────────────────
     # ThreadPoolExecutor at the folder level is fine: the heavy lifting
-    # (MediaPipe inference) happens in multiprocessing subprocesses inside
+    # (pose inference) happens in multiprocessing subprocesses inside
     # camkit3d.pose2d, so the GIL is not a bottleneck here.
     executor = ThreadPoolExecutor(max_workers=n_workers)
     futures = {
@@ -766,6 +789,7 @@ def run_batch(
             model_complexity, min_detection_confidence, min_tracking_confidence,
             smooth_landmarks, save_labeled_videos, cam_workers,
             do_smooth, cutoff_freq, sampling_freq, filter_order,
+            backend, overlay_style,
         ): folder
         for folder in folders
     }
@@ -852,7 +876,7 @@ def run_batch(
 def parse_args():
     p = argparse.ArgumentParser(
         description=(
-            "Batch 2D pose estimation with MediaPipe + Butterworth smoothing.\n\n"
+            "Batch 2D pose estimation + Butterworth smoothing.\n\n"
             "Scans subfolders of root_dir for a video subfolder (default:\n"
             "'synchronized_videos/') and runs pose estimation on all videos,\n"
             "then applies a low-pass Butterworth filter to smooth keypoints.\n\n"
@@ -873,6 +897,8 @@ def parse_args():
     p.add_argument("root_dir", type=Path, help="Root directory containing recording subfolders")
 
     pose = p.add_argument_group("Pose estimation")
+    pose.add_argument("--backend", default="mediapipe", choices=available_backends(),
+                      help="Pose model (default: mediapipe)")
     pose.add_argument("--model-complexity", type=int, default=2, choices=[0, 1, 2],
                       help="0=lite/fast, 1=full/balanced, 2=heavy/accurate (default: 2)")
     pose.add_argument("--det-conf", type=float, default=0.5,
@@ -881,6 +907,8 @@ def parse_args():
                       help="Min tracking confidence 0.0-1.0 (default: 0.5)")
     pose.add_argument("--no-labeled-video", action="store_true",
                       help="Skip generating labeled overlay videos (faster)")
+    pose.add_argument("--overlay-lines", default="white", choices=["white", "black"],
+                      help="Skeleton line colour on the overlay videos (default: white)")
 
     smooth = p.add_argument_group("Butterworth smoothing")
     smooth.add_argument("--no-smooth", action="store_true",
@@ -902,8 +930,9 @@ def parse_args():
     layout = p.add_argument_group("Directory layout")
     layout.add_argument("--video-subdir", type=str, default="synchronized_videos",
                         help="Video subfolder name (default: synchronized_videos)")
-    layout.add_argument("--output-subdir", type=str, default="mediapipe_output",
-                        help="Output subfolder name (default: mediapipe_output)")
+    layout.add_argument("--output-subdir", type=str, default=None,
+                        help="Output folder relative to each recording folder "
+                             "(default: pose2d/<backend run name>, e.g. pose2d/mediapipe-pose)")
     layout.add_argument("--pattern", type=str, default="*",
                         help="Glob pattern for subfolder names (default: *)")
 
@@ -933,4 +962,6 @@ if __name__ == "__main__":
         output_subdir=args.output_subdir,
         pattern=args.pattern,
         verbose=args.verbose,
+        backend=args.backend,
+        overlay_style={"line_color": args.overlay_lines},
     )
