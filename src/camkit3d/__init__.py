@@ -50,6 +50,7 @@ _LAZY = {
 _SUBMODULES = {
     "recorder", "sync", "sync_to_trigger", "pose2d", "pose3d",
     "analysis", "quick_view", "viewer", "data_viewer", "skeletons", "camera_check",
+    "paths",
 }
 
 __all__ = list(_LAZY)

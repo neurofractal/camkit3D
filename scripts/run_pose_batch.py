@@ -3,16 +3,16 @@
 Batch 2D Pose Estimation Runner
 ================================
 Discovers all subfolders under a root directory that contain a video
-subfolder (default: 'synchronized_videos/'), then runs 2D
-pose estimation on each folder and applies Butterworth low-pass
-smoothing to the resulting keypoints.
+subfolder (default: 'sync/', or 'synchronized_videos/' in older
+recordings), then runs 2D pose estimation on each folder and applies
+Butterworth low-pass smoothing to the resulting keypoints.
 
 What this script does
 ---------------------
   1. Scans a root directory for subfolders matching the expected layout
   2. For each valid folder:
      a) Runs the pose backend (default: MediaPipe Pose) on every video in
-        synchronized_videos/
+        the video subfolder
         (cameras are processed in parallel via multiprocessing)
      b) Saves labeled overlay videos + raw 2D keypoint .npy files
      c) Applies a 4th-order Butterworth low-pass filter (default 4 Hz)
@@ -30,13 +30,15 @@ Expected subfolder structure
 ----------------------------
     <root_dir>/
         block_01_left/
-            synchronized_videos/
+            sync/
                 camera_0_synchronized.mp4
                 camera_1_synchronized.mp4
                 ...
         block_02_right/
-            synchronized_videos/
+            sync/
                 ...
+
+    Older recordings with synchronized_videos/ instead of sync/ also work.
 
 Output structure (created per folder)
 -------------------------------------
@@ -72,7 +74,9 @@ Options
                          internally via multiprocessing, so keep this low (1-2)
                          unless you have many CPU cores and few cameras.
     --cam-workers        Max parallel cameras WITHIN a folder [default: auto]
-    --video-subdir       Name of video subfolder [default: synchronized_videos]
+    --video-subdir       Name of video subfolder [default: sync, or
+                         synchronized_videos if sync/ holds no videos]. A name
+                         given here is used as it is, with no fallback.
     --output-subdir      Output folder, relative to each recording folder
                          [default: pose2d/<run name of the backend>, i.e.
                          pose2d/mediapipe-pose]. Use mediapipe_output for the
@@ -141,6 +145,7 @@ try:
         smooth_keypoints_butterworth,
     )
     from camkit3d.pose2d.base import POSE2D_DIRNAME
+    from camkit3d.paths import LEGACY_SYNC_VIDEO_DIRS, SYNC_DIRNAME, find_sync_videos_dir
 except ImportError as e:
     sys.exit(
         f"[error] Could not import camkit3d.pose2d: {e}\n"
@@ -187,14 +192,35 @@ def _is_macos_tempfile(path: Path) -> bool:
     return path.name.startswith("._")
 
 
-def validate_folder(folder: Path, video_subdir: str = "synchronized_videos") -> tuple[bool, str]:
+def resolve_video_dir(folder: Path, video_subdir: Optional[str] = None) -> Path:
     """
-    Check whether a subfolder has videos to process.
+    Folder holding a recording's videos.
+
+    With no *video_subdir*, this is sync/, or synchronized_videos/ in older
+    recordings (FileNotFoundError if neither holds videos). A given
+    *video_subdir* is used as it is.
+    """
+    if video_subdir is None:
+        return find_sync_videos_dir(folder)
+    return folder / video_subdir
+
+
+def validate_folder(folder: Path, video_subdir: Optional[str] = None) -> tuple[bool, str]:
+    """
+    Check whether a subfolder has videos to process (see resolve_video_dir).
 
     Returns (True, "") if valid, or (False, reason) if not.
     """
     if not folder.is_dir():
         return False, "not a directory"
+
+    if video_subdir is None:
+        try:
+            find_sync_videos_dir(folder)
+        except FileNotFoundError:
+            looked = ", ".join(f"{d}/" for d in (SYNC_DIRNAME, *LEGACY_SYNC_VIDEO_DIRS))
+            return False, f"no *_synchronized videos in {looked}"
+        return True, ""
 
     video_dir = folder / video_subdir
     if not video_dir.is_dir():
@@ -217,7 +243,7 @@ def validate_folder(folder: Path, video_subdir: str = "synchronized_videos") -> 
 def discover_folders(
     root: Path,
     pattern: str = "*",
-    video_subdir: str = "synchronized_videos",
+    video_subdir: Optional[str] = None,
 ) -> tuple[list[Path], list[tuple[Path, str]]]:
     """
     Scan subfolders of *root* matching *pattern* for valid recording layouts.
@@ -246,8 +272,9 @@ def discover_folders(
 class FolderStatus:
     """Thread-safe status for one folder — written by worker, read by display."""
 
-    def __init__(self, name: str, n_cameras: int):
+    def __init__(self, name: str, n_cameras: int, video_dir: str = ""):
         self.name = name
+        self.video_dir = video_dir       # video subfolder used, shown in the table
         self.state = "waiting"           # waiting | pose | smoothing | done | error
         self.phase = ""
         self.n_cameras = n_cameras       # known at discovery time
@@ -334,7 +361,7 @@ class FolderResult:
 def process_folder(
     folder: Path,
     status: FolderStatus,
-    video_subdir: str,
+    input_video_dir: Path,
     output_subdir: str,
     model_complexity: int,
     min_detection_confidence: float,
@@ -358,7 +385,6 @@ def process_folder(
     t0 = time.perf_counter()
 
     try:
-        input_video_dir = folder / video_subdir
         output_dir = folder / output_subdir
 
         status.mark_pose()
@@ -531,6 +557,7 @@ def build_table(
     )
     tbl.add_column("",         width=2,  no_wrap=True)          # icon
     tbl.add_column("Folder",   ratio=3,  no_wrap=True)
+    tbl.add_column("Videos",   ratio=2,  no_wrap=True)          # subfolder used
     tbl.add_column("Cameras",  ratio=3,  no_wrap=True)          # bar + N/X
     tbl.add_column("Phase",    ratio=3,  no_wrap=True)
     tbl.add_column("Elapsed",  width=8,  justify="right", no_wrap=True)
@@ -545,7 +572,7 @@ def build_table(
         tbl.add_row(
             "[dim]…[/dim]",
             f"[dim]({', '.join(parts)} — not shown)[/dim]",
-            "", "", "",
+            "", "", "", "",
         )
 
     for s in display_order:
@@ -586,6 +613,7 @@ def build_table(
         tbl.add_row(
             icon,
             f"[{style}]{snap['name']}[/{style}]",
+            f"[dim]{s.video_dir}[/dim]",
             cam_str,
             phase_str,
             elapsed_str,
@@ -690,7 +718,7 @@ def run_batch(
     sampling_freq: float = 30.0,
     filter_order: int = 4,
     n_workers: int = 1,
-    video_subdir: str = "synchronized_videos",
+    video_subdir: Optional[str] = None,
     output_subdir: Optional[str] = None,
     pattern: str = "*",
     verbose: bool = False,
@@ -743,13 +771,15 @@ def run_batch(
     if not folders:
         sys.exit(
             f"[error] No valid folders found under {root_dir}\n"
-            f"        Expected: <subfolder>/{video_subdir}/*.mp4|avi|mov"
+            f"        Expected: <subfolder>/{video_subdir or SYNC_DIRNAME}/*.mp4|avi|mov"
         )
 
     # Count cameras per folder (needed for status objects and display)
+    video_dirs = {f: resolve_video_dir(f, video_subdir) for f in folders}
+    video_labels = {f: f"{video_subdir or video_dirs[f].name}/" for f in folders}
     folder_cam_counts = {}
     for f in folders:
-        vdir = f / video_subdir
+        vdir = video_dirs[f]
         n = len([
             v for v in (list(vdir.glob("*.mp4")) + list(vdir.glob("*.avi")) + list(vdir.glob("*.mov")))
             if not _is_macos_tempfile(v)
@@ -762,16 +792,16 @@ def run_batch(
         console.print(f"✓  Found [bold]{len(folders)}[/bold] valid folder(s), [bold]{total_videos}[/bold] total videos\n")
         for f in folders:
             n = folder_cam_counts[f]
-            console.print(f"     {f.name}/  [dim]({n} video{'s' if n != 1 else ''})[/dim]")
+            console.print(f"     {f.name}/  [dim]({n} video{'s' if n != 1 else ''} in {video_labels[f]})[/dim]")
         console.print()
     else:
         print(f"  ✓  Found {len(folders)} folder(s), {total_videos} total videos\n")
         for f in folders:
-            print(f"    · {f.name}  ({folder_cam_counts[f]} videos)")
+            print(f"    · {f.name}  ({folder_cam_counts[f]} videos in {video_labels[f]})")
         print()
 
     # ── Prepare status objects ─────────────────────────────────────────────
-    statuses = [FolderStatus(f.name, folder_cam_counts[f]) for f in folders]
+    statuses = [FolderStatus(f.name, folder_cam_counts[f], video_labels[f]) for f in folders]
     status_map = {f: s for f, s in zip(folders, statuses)}
 
     all_results: list[FolderResult] = []
@@ -785,7 +815,7 @@ def run_batch(
         executor.submit(
             process_folder,
             folder, status_map[folder],
-            video_subdir, output_subdir,
+            video_dirs[folder], output_subdir,
             model_complexity, min_detection_confidence, min_tracking_confidence,
             smooth_landmarks, save_labeled_videos, cam_workers,
             do_smooth, cutoff_freq, sampling_freq, filter_order,
@@ -878,8 +908,9 @@ def parse_args():
         description=(
             "Batch 2D pose estimation + Butterworth smoothing.\n\n"
             "Scans subfolders of root_dir for a video subfolder (default:\n"
-            "'synchronized_videos/') and runs pose estimation on all videos,\n"
-            "then applies a low-pass Butterworth filter to smooth keypoints.\n\n"
+            "'sync/', or 'synchronized_videos/' in older recordings) and runs\n"
+            "pose estimation on all videos, then applies a low-pass Butterworth\n"
+            "filter to smooth keypoints.\n\n"
             "A summary CSV is saved to root_dir/batch_pose_summary.csv."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -928,8 +959,9 @@ def parse_args():
                      help="Max parallel cameras per folder (default: auto)")
 
     layout = p.add_argument_group("Directory layout")
-    layout.add_argument("--video-subdir", type=str, default="synchronized_videos",
-                        help="Video subfolder name (default: synchronized_videos)")
+    layout.add_argument("--video-subdir", type=str, default=None,
+                        help="Video subfolder name, used as given (default: sync, or "
+                             "synchronized_videos if sync/ holds no videos)")
     layout.add_argument("--output-subdir", type=str, default=None,
                         help="Output folder relative to each recording folder "
                              "(default: pose2d/<backend run name>, e.g. pose2d/mediapipe-pose)")

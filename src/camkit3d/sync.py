@@ -48,6 +48,8 @@ import matplotlib
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 
+from camkit3d.paths import FRAME_MAPPINGS_NAME, QC_DIRNAME, SYNC_DIRNAME, find_sync_videos_dir, sync_dir
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  INTERNAL HELPERS
@@ -385,7 +387,7 @@ def verify_synced_videos(
     Checks that frame count, duration, frame rate and resolution match across
     cameras (and the expected values, when given). Run automatically at the end
     of :func:`synchronize_videos_to_ideal_fps`; can also be called on an
-    existing ``synchronized_videos`` folder.
+    existing ``sync`` folder (or ``synchronized_videos`` in older trials).
 
     Parameters
     ----------
@@ -468,7 +470,7 @@ def synchronize_videos_to_ideal_fps(
     trial_folder: str,
     target_fps: float = 30.0,
     raw_videos_subdir: str = "raw_videos",
-    out_subdir: str = "synchronized_videos",
+    out_subdir: str = SYNC_DIRNAME,
     max_time_diff_ms: float = 100.0,
     progress_callback=None,
     correct_timestamps: bool = True,
@@ -487,8 +489,8 @@ def synchronize_videos_to_ideal_fps(
        they reflect when frames were actually captured (see
        :func:`correct_frame_timestamps`).
        Saves ``camera_<id>_timestamps_corrected.npy`` and
-       ``timestamp_correction.json``; raw files are kept. Applied to all
-       cameras or none, so they share one time base.
+       ``timestamp_correction.json`` in the output folder; raw files are kept.
+       Applied to all cameras or none, so they share one time base.
 
     2. **Find the common time window** - The overlap region is defined as
        ``[max(start times), min(end times)]`` across all cameras.  Only this
@@ -505,7 +507,8 @@ def synchronize_videos_to_ideal_fps(
        camera ran slightly fast).
 
     5. **Write synchronised videos** - New MP4 files are written where frame
-       *n* of every camera corresponds to the same ideal time point.
+       *n* of every camera corresponds to the same ideal time point.  The
+       frame mapping is saved beside them as ``frame_mappings_to_ideal_fps.npz``.
 
     6. **Verify & report** - Output videos are re-opened and their frame
        count, duration, frame rate and resolution are checked
@@ -528,7 +531,8 @@ def synchronize_videos_to_ideal_fps(
     raw_videos_subdir : str
         Name of the subdirectory that holds the raw camera videos.
     out_subdir : str
-        Name of the subdirectory where synchronised videos will be written.
+        Name of the subdirectory for everything this function writes
+        (default ``sync``).
     max_time_diff_ms : float
         If a matched frame is further than this many milliseconds from the
         ideal tick a warning is printed (default 100 ms).
@@ -572,6 +576,8 @@ def synchronize_videos_to_ideal_fps(
     log(f"\nSynchronising {trial_folder.name} to {target_fps:g} fps ({len(camera_ids)} cameras)")
     timestamps_raw = {cid: ts.copy() for cid, ts in timestamps.items()}
 
+    out_dir.mkdir(parents=True, exist_ok=True)
+
     # -- 1b. Check and correct timestamps --------------------------------------
     corrections: Dict[int, Dict] = {}
     corrected_used = False
@@ -583,7 +589,7 @@ def synchronize_videos_to_ideal_fps(
             corrected_used = True
             for cam_id in camera_ids:
                 timestamps[cam_id] = corrections[cam_id]["corrected"]
-                np.save(trial_folder / f"camera_{cam_id}_timestamps_corrected.npy", timestamps[cam_id])
+                np.save(out_dir / f"camera_{cam_id}_timestamps_corrected.npy", timestamps[cam_id])
             log("done")
         else:
             failed = ", ".join(str(cid) for cid, c in corrections.items() if not c["applied"])
@@ -592,7 +598,7 @@ def synchronize_videos_to_ideal_fps(
             import json
             summary = {str(cid): {k: v for k, v in c.items() if k not in ("corrected", "frame_numbers")}
                        for cid, c in corrections.items()}
-            with open(trial_folder / "timestamp_correction.json", "w") as f:
+            with open(out_dir / "timestamp_correction.json", "w") as f:
                 json.dump({"used_corrected_timestamps": corrected_used, "cameras": summary}, f, indent=2,
                           default=lambda o: o.item() if hasattr(o, "item") else str(o))
         except Exception as e:
@@ -660,8 +666,6 @@ def synchronize_videos_to_ideal_fps(
                 f"{max_time_diff_ms:g} ms from the clock")
 
     # -- 7. Write synchronised videos ------------------------------------------
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     captures: Dict[int, cv2.VideoCapture] = {}
     for cam_id in camera_ids:
         cap = cv2.VideoCapture(str(video_files[cam_id]))
@@ -719,7 +723,7 @@ def synchronize_videos_to_ideal_fps(
             writer.release()
 
     # -- 9. Save frame-mapping indices -----------------------------------------
-    npz_path = trial_folder / "frame_mappings_to_ideal_fps.npz"
+    npz_path = out_dir / FRAME_MAPPINGS_NAME
     np.savez(
         npz_path,
         target_fps=target_fps,
@@ -1179,7 +1183,8 @@ def plot_sync_results(
     results : dict
         Output of :func:`synchronize_videos_to_ideal_fps`.
     trial_folder : str
-        Trial directory; the PNG goes to ``<trial_folder>/synchronization_plots/``.
+        Trial directory. The PNG goes to ``qc/`` inside the sync output folder
+        (``<trial_folder>/sync/qc/`` by default).
     figsize : ignored
         Kept for backwards compatibility; the size adapts to the number of cameras.
     save_plots, show_plots : bool
@@ -1206,8 +1211,8 @@ def plot_sync_results(
         _LAST_REPORT[id(results)] = fig
 
         if save_plots:
-            plot_dir = trial_folder / "synchronization_plots"
-            plot_dir.mkdir(exist_ok=True)
+            plot_dir = Path(results.get("output_dir", sync_dir(trial_folder))) / QC_DIRNAME
+            plot_dir.mkdir(parents=True, exist_ok=True)
             png_path = plot_dir / "sync_report.png"
             fig.savefig(png_path, dpi=150)
             results["sync_report"]["png"] = str(png_path)
@@ -1242,7 +1247,7 @@ def vid_sync(
     trial_folder: str,
     target_fps: float = 30.0,
     raw_videos_subdir: str = "raw_videos",
-    out_subdir: str = "synchronized_videos",
+    out_subdir: str = SYNC_DIRNAME,
     max_time_diff_ms: float = 100.0,
     progress_callback=None,
     figsize: Tuple[int, int] = (16, 12),
@@ -1315,7 +1320,7 @@ def vid_sync(
 
 def save_synced_videos_tiled(
     trial_folder: str,
-    synced_subdir: str = "synchronized_videos",
+    synced_subdir: Optional[str] = None,
     out_name: str = "synchronized_tiled.mp4",
     max_cols: int = 3,
     max_width: int = 1920,
@@ -1342,10 +1347,12 @@ def save_synced_videos_tiled(
     ----------
     trial_folder : str
         Path to the trial directory.
-    synced_subdir : str
-        Subdirectory containing the synchronised MP4 files.
+    synced_subdir : str, optional
+        Subdirectory containing the synchronised MP4 files. By default
+        ``sync/``, or ``synchronized_videos/`` for older trials.
     out_name : str
-        Filename for the tiled output video.
+        Filename for the tiled output video, written to ``qc/`` inside the
+        folder the videos came from.
     max_cols : int
         Maximum number of cameras per row in the grid.
     max_width : int
@@ -1364,12 +1371,13 @@ def save_synced_videos_tiled(
         Path to the written tiled video.
     """
     trial_folder = Path(trial_folder)
-    synced_dir = trial_folder / synced_subdir
-    out_path = trial_folder / out_name
+    synced_dir = find_sync_videos_dir(trial_folder) if synced_subdir is None else trial_folder / synced_subdir
+    out_path = synced_dir / QC_DIRNAME / out_name
 
     videos = sorted(synced_dir.glob("camera_*_synchronized.mp4"))
     if not videos:
         raise FileNotFoundError(f"No synchronized videos found in {synced_dir}")
+    out_path.parent.mkdir(exist_ok=True)
 
     caps = []
     cam_ids = []

@@ -33,9 +33,10 @@ Key features:
   left/right arm, left/right hand, left/right leg) built from each landmark's
   ``group`` and ``side``, so every landmark belongs to exactly one group.
 - Synchronised video. A Video panel (hidden at first; open it from the Panels
-  bar or press V) shows each camera's ``synchronized_videos/camera_N_synchronized.mp4``
-  next to the traces, driven by the same play button and playhead. Choose
-  which cameras to show and how many per row (1, 2, 3 or Auto). If the videos
+  bar or press V) shows each camera's ``sync/camera_N_synchronized.mp4``
+  (``synchronized_videos/`` in older trials) next to the traces, driven by the
+  same play button and playhead. Choose which cameras to show and how many per
+  row (1, 2, 3 or Auto). If the videos
   can't be found, or are in more than one place, pick one camera's video and
   the viewer uses the same location for every trial. Videos stream from disk
   in byte ranges, so the page never holds whole files. OpenCV's MPEG-4 Part 2
@@ -117,7 +118,7 @@ __all__ = ["data_viewer", "DataViewerSession", "find_3d_takes"]
 # Folders that never hold 3D output; skipping them keeps scans of large
 # recording trees quick.
 _SKIP_DIRS = {
-    "__pycache__", "node_modules", "raw_videos", "synchronized_videos",
+    "__pycache__", "node_modules", "raw_videos", "sync", "synchronized_videos",
     "labeled_videos", "data_2d", "qc",
 }
 _FPS_KEYS = ("fps", "frame_rate", "target_fps", "sampling_rate")
@@ -306,7 +307,7 @@ def _takes_from_arrays(source, names: Optional[Sequence[str]]) -> List[_Take]:
 
 _VIDEO_EXTS = (".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi")
 # Folders searched for synchronised videos first, inside each take.
-_SYNC_VIDEO_DIRS = ("synchronized_videos", "synchronised_videos")
+_SYNC_VIDEO_DIRS = ("sync", "synchronized_videos", "synchronised_videos")
 # Folders that hold other kinds of video and are not searched.
 _VIDEO_SKIP_DIRS = {"__pycache__", "node_modules", "raw_videos", "labeled_videos",
                     "labelled_videos", "data_2d", "animations", "qc"}
@@ -361,9 +362,9 @@ def _list_videos(folder: Path, pattern: Optional[str] = None) -> List[Path]:
 def _auto_find_videos(take_path: Path):
     """Find a take's synchronised videos. Returns (status, files, candidate folders).
 
-    Looks in ``synchronized_videos/`` first, then searches a few levels down for
-    files named ``*_synchronized.<ext>``. If those sit in more than one folder the
-    result is "ambiguous" and the user picks one.
+    Looks in ``sync/`` first, then ``synchronized_videos/`` (older trials), then
+    searches a few levels down for files named ``*_synchronized.<ext>``. If those
+    sit in more than one folder the result is "ambiguous" and the user picks one.
     """
     for name in _SYNC_VIDEO_DIRS:
         folder = take_path / name
@@ -2699,7 +2700,7 @@ function renderVideos() {
   } else if (d.status === 'nopath') {
     showVMsg('No folder to search', 'These trials were passed in as arrays, so there is no folder to look in. Choose one camera\'s video for this trial.', []);
   } else if (d.status !== 'ok' || !cams.length) {
-    showVMsg('No synchronised videos found', `Nothing in ${takeName} looks like a synchronised video. The viewer looks for a synchronized_videos folder, or files named like camera_0_synchronized.mp4${d.ruleFolder ? `, and checked ${d.ruleFolder}` : ''}. Choose one camera's video and every trial will use the same place.`, []);
+    showVMsg('No synchronised videos found', `Nothing in ${takeName} looks like a synchronised video. The viewer looks for a sync/ or synchronized_videos/ folder, or files named like camera_0_synchronized.mp4${d.ruleFolder ? `, and checked ${d.ruleFolder}` : ''}. Choose one camera's video and every trial will use the same place.`, []);
   } else {
     shown = cams.filter(c => !V.hidden.has(c.cam));
     if (shown.length) hideVMsg(); else showVMsg('No cameras selected', 'Pick cameras with the buttons above.');

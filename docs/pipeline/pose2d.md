@@ -10,7 +10,7 @@ Runs MediaPipe Pose on each synchronised video to extract 33 body keypoints per 
 from camkit3d.pose2d import PoseProcessor
 
 processor = PoseProcessor(
-    input_dir="recordings/trial_001/synchronized_videos",
+    input_dir="recordings/trial_001/sync",
     model_complexity=2,          # 0 fastest … 2 most accurate
 )
 metrics = processor.process_all_videos(save_labeled_videos=True)
@@ -53,7 +53,7 @@ clean_face_points_directory(data_2d, frame_width=1920, frame_height=1080)
 
 ```python
 processor = PoseProcessor(
-    input_dir="recordings/trial_001/synchronized_videos",
+    input_dir="recordings/trial_001/sync",
     overlay_style={"line_color": "black"},
 )
 ```

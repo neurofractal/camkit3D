@@ -38,7 +38,8 @@ Arguments
     --show-plots    Show plots interactively (default: False when batching)
     --quiet         Don't print each folder's synchronisation summary (verdicts are still listed)
 
-Each folder gets a sync_report.png (PASSED / CAUTION) in synchronization_plots/. After the
+Everything is written to sync/ inside each folder: the synchronised videos, frame mappings and
+corrected timestamps, with a sync_report.png (PASSED / CAUTION) in sync/qc/. After the
 progress table, each folder's synchronisation summary is printed, then a list of verdicts.
 """
 

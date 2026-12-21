@@ -21,8 +21,11 @@ trial_001/
 ├── raw_videos/                     # Stage 1 output
 │   ├── camera_0.avi
 │   └── camera_0_timestamps.npy
-├── synchronized_videos/            # Stage 2 output
-│   └── camera_0_synchronized.avi
+├── sync/                           # Stage 2 output
+│   ├── camera_0_synchronized.mp4
+│   ├── frame_mappings_to_ideal_fps.npz
+│   └── qc/
+│       └── sync_report.png
 ├── pose2d/mediapipe-pose/          # Stage 3 output
 │   ├── skeleton.yaml
 │   ├── data_2d/

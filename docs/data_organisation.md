@@ -46,16 +46,17 @@ It reads `raw_videos/` and the `camera_*_timestamps.npy` arrays, and writes:
 
 ```
 recordings/2026-02-06_14-54-43/
-├── synchronized_videos/
-│   ├── camera_0_synchronized.mp4    <- all cameras now share a frame clock
-│   ├── camera_1_synchronized.mp4
-│   └── camera_2_synchronized.mp4
-├── frame_mappings_to_ideal_fps.npz  <- ideal_times + per-camera source-frame indices
-├── synchronization_plots/
-│   ├── sync_analysis.png            <- 6-panel timing diagnostics
-│   ├── sync_analysis.pdf
-│   └── sync_summary.png             <- per-camera error bar/box plots
-└── synchronized_tiled.mp4           <- optional tiled grid for visual QC
+└── sync/
+    ├── camera_0_synchronized.mp4             <- all cameras now share a frame clock
+    ├── camera_1_synchronized.mp4
+    ├── camera_2_synchronized.mp4
+    ├── frame_mappings_to_ideal_fps.npz       <- ideal_times + per-camera source-frame indices
+    ├── camera_*_timestamps_corrected.npy     <- dejittered timestamps (raw files kept)
+    ├── timestamp_correction.json             <- per-camera correction summary
+    ├── synced_frame_times.npy / .txt         <- optional: seconds since the start trigger (`correct_trial_time`)
+    └── qc/
+        ├── sync_report.png                   <- PASSED / CAUTION report: timestamps, jitter, lost frames
+        └── synchronized_tiled.mp4            <- optional tiled grid for checking by eye
 ```
 
 After this stage every synchronised video has an **identical frame count**, so
@@ -68,30 +69,51 @@ is fully reproducible.
 ## Stage 3 — 2D pose (`pose2d.py`)
 
 `PoseProcessor` runs MediaPipe Pose on each synchronised video. Its input is the
-`synchronized_videos/` folder; its output directory is customisable (default is
-`mediapipe_output/`). Camera names carry the video stem, e.g.
-`camera_0_synchronized`.
+`sync/` folder. Output goes to `<trial>/pose2d/<run>/`, where the
+run is named after the pose model, so results from different models sit side by
+side. Pass `run_name` to change the name, or `output_dir` to write somewhere
+else. Camera names carry the video stem, e.g. `camera_0_synchronized`.
 
 ```
 recordings/2026-02-06_14-54-43/
-└── mediapipe_output/                        <- output_dir (your choice)
-    ├── data_2d/
-    │   ├── camera_0_synchronized_keypoints.npy     <- (n_frames, 33, 3) = x, y, confidence (pixels)
-    │   ├── camera_0_synchronized_keypoints.npz     <- same data + landmark names, compressed
-    │   ├── camera_0_synchronized_metadata.json     <- shape, landmark names, coord system
-    │   └── ...                                      (one set per camera)
-    ├── labeled_videos/
-    │   └── camera_0_synchronized_labeled.mp4       <- skeleton overlay for QC
-    └── pose_estimation_summary.txt                 <- detection rate + confidence per camera
+└── pose2d/
+    └── mediapipe-pose/                          <- one folder per run
+        ├── skeleton.yaml                        <- frozen copy of the skeleton
+        ├── data_2d/
+        │   ├── camera_0_synchronized_keypoints.npy     <- (n_frames, 33, 3) = x, y, confidence (pixels)
+        │   ├── camera_0_synchronized_keypoints.npz     <- same data + landmark names, compressed
+        │   ├── camera_0_synchronized_metadata.json     <- shape, landmark names, skeleton, model
+        │   └── ...                                      (one set per camera)
+        └── qc/
+            ├── labeled_videos/
+            │   └── camera_0_synchronized_labeled.mp4   <- skeleton overlay
+            └── pose_estimation_summary.txt             <- detection rate + confidence per camera
 ```
 
 The `.npy` keypoint arrays in `data_2d/` are the files the 3D stage consumes.
+
+`skeleton.yaml` is a copy of the skeleton descriptor, so the data always carries
+the exact skeleton that made it, even if the packaged YAML changes later. Each
+`_metadata.json` records where the keypoints came from:
+
+| Key | Holds |
+|---|---|
+| `skeleton_id` | skeleton the landmarks follow, e.g. `mediapipe_pose` |
+| `skeleton_sha256` | checksum of `skeleton.yaml` |
+| `backend` | pose model, e.g. `mediapipe` |
+| `backend_settings` | settings the model ran with |
+| `backend_versions` | versions of the model's packages |
+
+Trials processed with earlier versions keep their `mediapipe_output/` folder, with
+`labeled_videos/` and the summary at its top level. Pass its path explicitly to
+work with one.
 
 **Optional cleaning** (smoothing, lower-body removal, face-edge cleaning) runs
 over `data_2d/`. By default it **overwrites the keypoint files in place**; pass
 an `output_dir` to write a cleaned copy instead:
 
 ```
+pose2d/mediapipe-pose/
     ├── data_2d/                 <- raw 2D keypoints
     ├── data_2d_upper/           <- e.g. lower body removed (optional copy)
     └── data_2d_cleaned/         <- e.g. face-edge cleaned (optional copy)
@@ -104,14 +126,17 @@ an `output_dir` to write a cleaned copy instead:
 
 `Pose3DProjector` triangulates the 2D keypoints into 3D using the camera
 calibration. It reads **two** inputs — the `data_2d/` keypoints and your
-`camera_calibration.toml` — and writes the 3D points plus a metrics report.
+`camera_calibration.toml` — and writes the 3D points plus a metrics report. By
+default they go to `<trial>/pose3d/<run>/`, named after the 2D run they came from;
+pass `output_path` to `save_3d_data()` and `save_metrics()` to write elsewhere.
 
 ```
 recordings/2026-02-06_14-54-43/
-└── pose_3d/                        <- output_dir (your choice)
-    ├── pose_3d.npy                 <- (n_frames, 33, 3) = x, y, z in millimetres
-    ├── pose_3d.json                <- shape, camera names, skeleton id, units
-    └── projection_metrics.txt      <- reprojection error summary
+└── pose3d/
+    └── mediapipe-pose/                 <- same name as the pose2d run
+        ├── pose_3d.npy                 <- (n_frames, 33, 3) = x, y, z in millimetres
+        ├── pose_3d.json                <- shape, camera names, skeleton id, units
+        └── projection_metrics.txt      <- reprojection error summary
 ```
 
 `camera_calibration.toml` holds per-camera intrinsics and extrinsics in `cam_*`
@@ -124,7 +149,7 @@ by default (e.g. `camera_1_synchronized`).
 
 ---
 
-## Stage 5 — Analysis & visualisation (`analysis.py`, `viewer.py`)
+## Stage 5 — Analysis & visualisation (`analysis.py`, `quick_view.py`)
 
 This stage reads `pose_3d.npy` and produces cleaned/aligned arrays, static
 plots, animations, and interactive viewers. Gap-filling (`interpolate_nans`) and
@@ -136,7 +161,7 @@ recordings/2026-02-06_14-54-43/
 ├── pose_3d_filled.npy              <- gap-filled / aligned array (whatever you save)
 ├── animations/
 │   └── pose_front.mp4              <- rendered skeleton video (FFmpeg)
-├── pose_viewer.html                <- standalone interactive 3D viewer
+├── quick_view.html                 <- standalone interactive 3D view (quick_view)
 └── reprojection_errors.png         <- quality plots
 ```
 
@@ -180,15 +205,18 @@ recordings/
     ├── raw_videos/                         [1] camera_<id>.avi
     ├── camera_<id>_timestamps.npy          [1]
     ├── metadata.txt                        [1]
-    ├── synchronized_videos/                [2] camera_<id>_synchronized.mp4
-    ├── frame_mappings_to_ideal_fps.npz     [2]
-    ├── synchronization_plots/              [2]
-    ├── synchronized_tiled.mp4              [2]
-    ├── mediapipe_output/                   [3]
-    │   ├── data_2d/                             *_keypoints.npy / .npz / .json
-    │   ├── labeled_videos/                      *_labeled.mp4
-    │   └── pose_estimation_summary.txt
-    ├── pose_3d/                            [4]
+    ├── sync/                               [2] camera_<id>_synchronized.mp4
+    │   ├── frame_mappings_to_ideal_fps.npz
+    │   ├── camera_<id>_timestamps_corrected.npy, timestamp_correction.json
+    │   ├── synced_frame_times.npy / .txt
+    │   └── qc/                                  sync_report.png, synchronized_tiled.mp4
+    ├── pose2d/mediapipe-pose/              [3]
+    │   ├── skeleton.yaml
+    │   ├── data_2d/                             *_keypoints.npy / .npz, *_metadata.json
+    │   └── qc/
+    │       ├── labeled_videos/                  *_labeled.mp4
+    │       └── pose_estimation_summary.txt
+    ├── pose3d/mediapipe-pose/              [4]
     │   ├── pose_3d.npy / .json
     │   └── projection_metrics.txt
     └── (analysis outputs)                  [5] animations/, *.html, plots

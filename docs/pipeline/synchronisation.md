@@ -12,4 +12,4 @@ from camkit3d import vidSync
 results, figures = vidSync("recordings/trial_001", target_fps=30.0)
 ```
 
-**Outputs:** `synchronized_videos/camera_*_synchronized.avi` + sync report and plots.
+**Outputs:** in `recordings/trial_001/sync/`: `camera_*_synchronized.mp4`, the frame mappings and the corrected timestamps, with the sync report in `sync/qc/`.

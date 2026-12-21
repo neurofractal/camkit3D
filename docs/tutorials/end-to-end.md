@@ -159,7 +159,7 @@ from camkit3d.pose2d import (
     clean_face_points_directory,
 )
 
-INPUT_VIDEO_DIR = SESSION_DIR / 'synchronized_videos'
+INPUT_VIDEO_DIR = SESSION_DIR / 'sync'
 MP_OUTPUT_DIR   = SESSION_DIR / 'pose2d/mediapipe-pose'
 MP_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 

@@ -77,7 +77,7 @@ class PoseProcessor:
         
     Example:
         >>> processor = PoseProcessor(
-        ...     input_dir="path/to/trial/synchronized_videos",
+        ...     input_dir="path/to/trial/sync",
         ... )
         >>> metrics = processor.process_all_videos()
         >>> for metric in metrics.values():
@@ -190,7 +190,7 @@ class PoseProcessor:
                     f"run_name may only contain lowercase letters, digits and hyphens, "
                     f"got {run_name!r}"
                 )
-            # absolute(), not resolve(): if synchronized_videos/ is a link, the output
+            # absolute(), not resolve(): if the video folder is a link, the output
             # belongs beside the link, not beside the folder it points to.
             output_dir = self.input_dir.absolute().parent / POSE2D_DIRNAME / run_name
         self.output_dir = Path(output_dir)

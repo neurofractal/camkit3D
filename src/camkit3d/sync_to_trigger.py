@@ -33,20 +33,23 @@ from pathlib import Path
 
 import numpy as np
 
+from camkit3d.paths import SYNCED_FRAME_TIMES_NAME, find_frame_mappings, sync_dir
+
 
 def correct_trial_time(trial_folder) -> np.ndarray:
     """Output every synced frame a time in seconds since the DataPixx start trigger.
 
-    Reads two files from the trial folder:
+    Reads two files:
 
-    - ``frame_mappings_to_ideal_fps.npz`` (from sync): the Camera time of every
-      synced frame (``ideal_times``).
+    - ``sync/frame_mappings_to_ideal_fps.npz`` (from sync; in the trial folder
+      itself for older trials): the Camera time of every synced frame
+      (``ideal_times``).
     - ``recording_timing.json`` (from the recorder): the start trigger, logged as
       two clock readings taken just before and just after the DataPixx call. T0 is
       their midpoint.
 
     Writes ``synced_frame_times.npy`` and ``synced_frame_times.txt`` (one time per
-    line) to the trial folder, and prints when synced frame 0 starts relative to
+    line) to ``<trial>/sync/``, and prints when synced frame 0 starts relative to
     the trigger.
 
     Returns
@@ -55,11 +58,12 @@ def correct_trial_time(trial_folder) -> np.ndarray:
         Trigger time (s) of each synced frame; element n is synced frame n.
     """
     trial_folder = Path(trial_folder)
-    mapping_file = trial_folder / "frame_mappings_to_ideal_fps.npz"
     timing_file = trial_folder / "recording_timing.json"
 
-    if not mapping_file.exists():
-        raise FileNotFoundError(f"{mapping_file} not found: run sync first (vid_sync).")
+    try:
+        mapping_file = find_frame_mappings(trial_folder)
+    except FileNotFoundError as e:
+        raise FileNotFoundError(f"{e}. Run sync first (vid_sync).") from None
     if not timing_file.exists():
         raise FileNotFoundError(f"{timing_file} not found: trials recorded before 30 Nov 2026 "
                                 f"have no logged trigger times.")
@@ -76,11 +80,13 @@ def correct_trial_time(trial_folder) -> np.ndarray:
 
     trigger_time = camera_time - T0
 
-    np.save(trial_folder / "synced_frame_times.npy", trigger_time)
-    np.savetxt(trial_folder / "synced_frame_times.txt", trigger_time, fmt="%.6f",
+    out_dir = sync_dir(trial_folder)
+    out_dir.mkdir(exist_ok=True)           # older trials have no sync/ folder
+    np.save(out_dir / f"{SYNCED_FRAME_TIMES_NAME}.npy", trigger_time)
+    np.savetxt(out_dir / f"{SYNCED_FRAME_TIMES_NAME}.txt", trigger_time, fmt="%.6f",
                header="Trigger time (s) of each synced frame: seconds since the DataPixx start "
                       "trigger. Line n = synced frame n.")
 
     print(f"Synced frame 0 starts {trigger_time[0] * 1e3:+.2f} ms after the start trigger "
-          f"({len(trigger_time)} frames, saved to synced_frame_times.npy / .txt)")
+          f"({len(trigger_time)} frames, saved to {out_dir.name}/{SYNCED_FRAME_TIMES_NAME}.npy / .txt)")
     return trigger_time

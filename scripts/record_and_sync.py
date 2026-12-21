@@ -9,6 +9,7 @@ import time
 import sys
 from pathlib import Path
 
+from camkit3d.paths import sync_dir, sync_qc_dir
 from camkit3d.recorder import MultiCamRecorder
 from camkit3d.sync import synchronize_videos_to_ideal_fps, plot_sync_results, plot_sync_summary_stats
 
@@ -153,8 +154,8 @@ Examples:
         print("SUMMARY")
         print("=" * 60)
         print(f"Recording folder:     {trial_dir}")
-        print(f"Synchronized videos:  {Path(trial_dir) / 'synchronized_videos'}")
-        print(f"Plots:                {Path(trial_dir) / 'synchronization_plots'}")
+        print(f"Synchronized videos:  {sync_dir(trial_dir)}")
+        print(f"Plots:                {sync_qc_dir(trial_dir)}")
         print("=" * 60 + "\n")
 
         print("✓ All done!")

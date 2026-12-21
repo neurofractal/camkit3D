@@ -17,7 +17,8 @@ python scripts/run_sync_batch.py /path/to/recordings --fps 30 --workers 4
 
 It scans each subfolder for `camera_*_timestamps.npy` files plus a
 `raw_videos/` folder of `.avi`/`.mp4` videos, skips any that don't match (with a
-reason), then writes synchronised videos for each valid trial. The live table
+reason), then writes synchronised videos to `sync/` in each valid trial, with a
+sync report in `sync/qc/`. The live table
 shows per-folder frame progress, current phase, and elapsed time; a final
 summary reports how many folders succeeded, failed, or were skipped.
 
@@ -31,7 +32,7 @@ summary reports how many folders succeeded, failed, or were skipped.
 ## 2. Batch 2D pose — `run_pose_batch.py`
 
 Runs MediaPipe pose estimation + Butterworth smoothing on every folder
-containing a `synchronized_videos/` subfolder.
+containing a `sync/` subfolder (or `synchronized_videos/` in older recordings).
 
 ```bash
 python scripts/run_pose_batch.py /path/to/recordings
