@@ -21,7 +21,6 @@ Typical use in the other modules::
     pose = skeletons.load()               # default skeleton
     edges       = pose.edges              # replaces SKELETON_CONNECTIONS
     edge_colors = pose.edge_colors        # replaces _connection_color()
-    thresholds  = pose.confidence_thresholds()   # replaces _per_kp_threshold
 """
 
 from __future__ import annotations

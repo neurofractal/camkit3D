@@ -1,6 +1,6 @@
 # Skeletons
 CamKit3D defaults to the **MediaPipe Pose** skeleton (BlazePose, 33 landmarks,
-MediaPipe 0.10.21). However the package is **skeleton-agnostic** by design: 
+MediaPipe 0.10.21). However the package is **skeleton-agnostic**: 
 nothing in the 2D detection, 3D triangulation,
 viewer, or analysis code hard-codes which landmarks exist or how they connect.
 Instead, every pipeline reads a *skeleton descriptor* — a small YAML file that
@@ -21,7 +21,7 @@ A skeleton is a named set of landmarks and the relationships between them.
 - **What are the points?** An ordered list of landmarks, each with an index, a
    name, the body part it belongs to, and its left/right/center side.
 - **How do they group?** Named sets of landmarks (`face`, `torso`,
-   `left_hand`, …) used for colouring and per-part confidence thresholds.
+   `left_hand`, …) used for defining which colours correspond to which points.
 - **How do they connect?** Pairs of landmarks joined by a "bone" when the
    skeleton is drawn.
 - **Where are the reference points?** Anatomical anchors (hips, shoulders,
@@ -44,7 +44,7 @@ from camkit3d import skeletons
 pose = skeletons.load("mediapipe_pose")  # load by id
 pose = skeletons.load()                  # default skeleton (mediapipe_pose)
 
-skeletons.available()                    # ['mediapipe_holistic', 'mediapipe_pose']
+skeletons.available()                    # ['mediapipe_pose']
 ```
 
 Once loaded, a skeleton provides everything the pipelines need:
@@ -64,7 +64,6 @@ pose.has_anchors("left_hip", "right_hip")   # True
 
 pose.edges                    # [(0, 1), (1, 2), ...]  — skeleton connections
 pose.edge_colors              # ['#FF6B6B', ...]       — colour per edge
-pose.confidence_thresholds()  # per-landmark threshold array, shape (33,)
 ```
 
 Pipeline functions will accept a skeleton when relevant:
@@ -75,7 +74,7 @@ from camkit3d.pose3d import Pose3DProjector
 projector = Pose3DProjector(
     calibration_path=calib,
     keypoints_dir=kp_dir,
-    skeleton="mediapipe_holistic",   # id string or a loaded PoseDefinition
+    skeleton="mediapipe_pose",   # id string or a loaded PoseDefinition
 )
 ```
 
@@ -99,30 +98,6 @@ pose.anchor("left_hip") # 23
 
 ![](images/pose_landmarks_index.png)
 
-## Alternative Skeleton: MediaPipe Holistic (543 landmarks)
-
-The combined skeleton: body + dense face mesh + detailed hands, concatenated
-into one index space.
-
-| Block      | Indices   | Count | Notes                                  |
-|------------|-----------|-------|----------------------------------------|
-| pose       | 0 – 32    | 33    | identical to `mediapipe_pose`          |
-| face       | 33 – 500  | 468   | dense face mesh                        |
-| left hand  | 501 – 521 | 21    | full finger articulation               |
-| right hand | 522 – 542 | 21    | full finger articulation               |
-
-* **Face/hand confidence is presence, not quality** (see the note under
-  `groups`). The 468 face points especially do not triangulate well across
-  cameras — they are designed for a single frontal view — so for 3D work you
-  typically capture with face disabled and rely on pose + hands.
-
-```python
-h = skeletons.load("mediapipe_holistic")
-h.num_landmarks    # 543
-h.hand_indices     # [501..542]  — both hands, role-resolved
-h.body_indices     # the 33 pose points
-```
-
 ---
 
 ## Writing a new skeleton
@@ -135,8 +110,27 @@ h.body_indices     # the 33 pose points
 3. Load it: `skeletons.load("<your_id>")`. Fix any validation errors.
 4. Use it: pass `skeleton="<your_id>"` to the pipelines.
 
-When making the YAML file, only `metadata`,`landmarks`, `groups`, and `connections` 
-are required. See the [default CamKit3d YAML file](https://github.com/neurofractal/camkit3D/blob/main/src/camkit3d/skeletons/data/mediapipe_pose.yaml) for more details.
+Only `metadata.skeleton_id` and `landmarks` (each with an `index` and a `name`)
+are required. This is a complete skeleton:
+
+```yaml
+metadata:
+  skeleton_id: helmet
+  kind: rigid_object
+landmarks:
+  - {index: 0, name: front, definition: "Centre of the front ridge, at its highest point"}
+  - {index: 1, name: back}
+```
+
+Add `connections` to draw lines between points, `groups` for colours, and
+`anatomy` for body orientation.
+
+* **`metadata.kind`** says what the skeleton describes: `body`, `hand`, `face`,
+  `object` or `rigid_object`. If left out, it is `body`.
+* **`landmarks[].definition`** is an optional sentence saying exactly where the
+  point sits, so that different people label it the same way.
+
+See the [default CamKit3d YAML file](https://github.com/neurofractal/camkit3D/blob/main/src/camkit3d/skeletons/data/mediapipe_pose.yaml) for more details.
 
 ---
 
@@ -146,13 +140,14 @@ are required. See the [default CamKit3d YAML file](https://github.com/neurofract
 |------------------------------|------------------------------------------------|
 | `load(id="mediapipe_pose")`  | a validated `PoseDefinition` (cached)          |
 | `available()`                | sorted list of skeleton ids                    |
+| `.kind`                      | `body`, `hand`, `face`, `object` or `rigid_object` |
 | `.num_landmarks`             | landmark count                                 |
 | `.names`                     | landmark names, ordered by index               |
 | `.index_of(name)`            | index for a landmark name                      |
+| `.landmarks[i].definition`   | where landmark `i` sits, or `None`             |
 | `.group_indices(group)`      | indices in a named group                       |
 | `.face_indices` / `.hand_indices` / `.body_indices` | role-resolved index lists   |
 | `.anchor(role)`              | index for an anatomical role                   |
 | `.has_anchors(*roles)`       | whether all given roles are defined            |
 | `.edges`                     | list of `(start, end)` connections             |
 | `.edge_colors`               | hex colour per edge                            |
-| `.confidence_thresholds()`   | per-landmark threshold array                   |

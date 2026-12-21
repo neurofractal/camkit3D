@@ -8,18 +8,14 @@ place rather than hard-coding them.
 
 Key features:
 
-- One descriptor, many skeletons. A YAML file per skeleton (MediaPipe Pose,
-  MediaPipe Holistic, and so on) is parsed into a validated object, so
-  supporting a new skeleton means adding data, not code.
-- Strict validation. On construction it checks that landmark indices are
-  contiguous and that every group, connection, symmetry pair, and anatomy
-  anchor references a real landmark, catching malformed descriptors early.
-- Role-based lookups. Callers ask for semantic roles (face, hand, body) and
+- It checks that landmark indices are contiguous and that every group, 
+  connection, symmetry pair, and anatomy anchor references a real landmark, 
+  catching malformed descriptors early.
+- Code asks for semantic labels (face, hand, body) and
   anatomy anchors (left_hip, and so on) rather than raw indices, so code
   written against one skeleton keeps working when the group naming differs.
-- Derived accessors. Edges, per-edge colours, per-landmark confidence
-  thresholds, and colour-by-index are computed from the descriptor for the
-  drawing and triangulation stages.
+- Edges, per-edge colours, and colour-by-index are computed
+  from the descriptor for the drawing stages.
 
 You normally do not import this module directly. Use
 ``camkit3d.skeletons.load(...)`` instead, which returns a cached, validated
@@ -34,9 +30,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-import numpy as np
+__all__ = ["PoseDefinition", "Landmark", "Group", "Connection", "KINDS"]
 
-__all__ = ["PoseDefinition", "Landmark", "Group", "Connection"]
+# Allowed values of metadata.kind: what sort of thing the skeleton describes.
+KINDS = ("body", "hand", "face", "object", "rigid_object")
 
 
 @dataclass(frozen=True)
@@ -46,6 +43,7 @@ class Landmark:
     name: str
     group: str
     side: str  # 'left' | 'right' | 'center'
+    definition: Optional[str] = None  # where exactly the point sits, for labelling
 
 
 @dataclass(frozen=True)
@@ -54,7 +52,6 @@ class Group:
     name: str
     indices: Tuple[int, ...]
     color: str
-    confidence_threshold: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -84,8 +81,6 @@ class PoseDefinition:
     anatomy : dict of str -> int
         Semantic role -> landmark index (e.g. ``{'left_hip': 23}``). May be
         empty for skeletons that don't define anchors.
-    virtual_landmarks : list of dict
-    segments : list of dict
 
     Notes
     -----
@@ -101,8 +96,6 @@ class PoseDefinition:
     symmetry: Dict = field(default_factory=dict)
     anatomy: Dict[str, int] = field(default_factory=dict)
     roles: Dict[str, List[str]] = field(default_factory=dict)
-    virtual_landmarks: List[Dict] = field(default_factory=list)
-    segments: List[Dict] = field(default_factory=list)
 
     # ── Construction ────────────────────────────────────────────────
     @classmethod
@@ -119,6 +112,7 @@ class PoseDefinition:
                 name=lm["name"],
                 group=lm.get("group", ""),
                 side=lm.get("side", "center"),
+                definition=lm.get("definition"),
             )
             for lm in raw.get("landmarks", [])
         ]
@@ -129,7 +123,6 @@ class PoseDefinition:
                 name=name,
                 indices=tuple(g["indices"]),
                 color=g["color"],
-                confidence_threshold=g.get("confidence_threshold"),
             )
             for name, g in raw.get("groups", {}).items()
         }
@@ -155,8 +148,6 @@ class PoseDefinition:
             symmetry=symmetry,
             anatomy={k: int(v) for k, v in raw.get("anatomy", {}).items()},
             roles={k: list(v) for k, v in raw.get("roles", {}).items()},
-            virtual_landmarks=raw.get("virtual_landmarks", []),
-            segments=raw.get("segments", []),
         )
         obj.validate()
         return obj
@@ -164,6 +155,12 @@ class PoseDefinition:
     # ── Validation ──────────────────────────────────────────────────
     def validate(self) -> None:
         """Raise ValueError if the descriptor is internally inconsistent."""
+        if self.kind not in KINDS:
+            raise ValueError(
+                f"{self.skeleton_id}: metadata.kind={self.kind!r} is not one of "
+                f"{', '.join(KINDS)}"
+            )
+
         n = self.num_landmarks
         declared = self.metadata.get("num_landmarks")
         if declared is not None and declared != n:
@@ -219,6 +216,15 @@ class PoseDefinition:
                 )
 
     # ── Derived accessors ───────────────────────────────────────────
+    @property
+    def kind(self) -> str:
+        """What the skeleton describes, one of :data:`KINDS`.
+
+        Descriptors without ``metadata.kind`` (including the copies frozen with
+        older recordings) are bodies.
+        """
+        return self.metadata.get("kind", "body")
+
     @property
     def num_landmarks(self) -> int:
         return len(self.landmarks)
@@ -325,36 +331,6 @@ class PoseDefinition:
             if index in g.indices:
                 return g.color
         return "#888888"
-
-    def confidence_thresholds(self, default: float = 0.3) -> np.ndarray:
-        """Per-landmark confidence-threshold array of shape (num_landmarks,).
-
-        Mirrors the per-keypoint threshold array built in pose3d.py, driven by
-        each group's ``confidence_threshold``. Where a landmark belongs to more
-        than one group with a threshold (e.g. hands are in both 'hand' and an
-        'arm' group), the groups named 'face' and 'hand' take priority, so the
-        stricter face/hand thresholds win. Any remaining ties fall to the
-        larger (stricter) threshold.
-        """
-        thr = np.full(self.num_landmarks, default, dtype=float)
-
-        # Pass 1: broad groups (everything except face/hand); stricter wins
-        for name, g in self.groups.items():
-            if name in ("face", "hand") or g.confidence_threshold is None:
-                continue
-            for i in g.indices:
-                thr[i] = max(thr[i], g.confidence_threshold) \
-                    if thr[i] != default else g.confidence_threshold
-
-        # Pass 2: face then hand override (these are the priority groups)
-        for name in ("face", "hand"):
-            g = self.groups.get(name)
-            if g is None or g.confidence_threshold is None:
-                continue
-            for i in g.indices:
-                thr[i] = g.confidence_threshold
-
-        return thr
 
     def __str__(self) -> str:
         return (f"<PoseDefinition '{self.skeleton_id}': "
