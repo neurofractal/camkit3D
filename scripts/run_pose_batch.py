@@ -433,7 +433,8 @@ def process_folder(
         if do_smooth:
             status.mark_smoothing()
             data_2d_dir = output_dir / "data_2d"
-            keypoint_files = sorted(data_2d_dir.glob("*_keypoints.npy"))
+            keypoint_files = sorted(f for f in data_2d_dir.glob("*_keypoints.npy")
+                                    if not _is_macos_tempfile(f))
 
             if not keypoint_files:
                 result.warnings.append("No keypoint .npy files found for smoothing")

@@ -243,6 +243,8 @@ class PoseProcessor:
     def get_video_files(self) -> List[Path]:
         """
         Get all video files from the input directory.
+
+        Skips the hidden "._" files macOS adds to external drives.
         
         Returns:
             List of Path objects for video files
@@ -253,7 +255,7 @@ class PoseProcessor:
         for ext in video_extensions:
             video_files.extend(self.input_dir.glob(f'*{ext}'))
         
-        video_files = sorted(video_files)
+        video_files = sorted(v for v in video_files if not v.name.startswith("._"))
         logger.info(f"Found {len(video_files)} video files")
         
         return video_files
@@ -812,7 +814,8 @@ def remove_lower_body_directory(
     in_place = output_dir.resolve() == input_dir.resolve()
 
     files = [f for f in sorted(input_dir.glob(pattern))
-             if not f.name.endswith("_face_edge_mask.npy")]
+             if not f.name.startswith("._")
+             and not f.name.endswith("_face_edge_mask.npy")]
     if not files:
         logger.warning(f"No files found matching pattern: {pattern}")
         return {}
