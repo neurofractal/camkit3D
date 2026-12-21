@@ -212,11 +212,9 @@ class Pose3DProjector:
         Minimum contributing views required to triangulate a point; otherwise
         the point is NaN.
     confidence_threshold : float, default 0.6
-        Body-landmark confidence threshold. Under the hard gate, views below
-        this are dropped. Under soft weighting it is not used as a hard cutoff
-        (see ``soft_center``).
-    face_confidence_threshold, hand_confidence_threshold : float, optional
-        Per-group thresholds; default to ``confidence_threshold``.
+        Confidence threshold for every landmark. Under the hard gate, views
+        below this are dropped. Under soft weighting it is not used as a hard
+        cutoff (see ``soft_center``).
     reprojection_error_threshold : float, default 15.0
         Scale (pixels) of the reprojection-error step. Under the hard gate,
         views with error above this are rejected; under soft weighting it sets
@@ -258,8 +256,6 @@ class Pose3DProjector:
         keypoints_dir: str,
         min_cameras_for_triangulation: int = 2,
         confidence_threshold: float = 0.6,
-        face_confidence_threshold: Optional[float] = None,
-        hand_confidence_threshold: Optional[float] = None,
         reprojection_error_threshold: float = 15.0,
         use_iterative_rejection: bool = True,
         soft_weighting: bool = True,
@@ -273,17 +269,7 @@ class Pose3DProjector:
         self.keypoints_dir = Path(keypoints_dir)
         self.min_cameras = min_cameras_for_triangulation
 
-        # Confidence thresholds. Face and hand default to the body value; pass
-        # explicit values to gate those groups more or less strictly.
         self.confidence_threshold = confidence_threshold
-        self.face_confidence_threshold = (
-            face_confidence_threshold if face_confidence_threshold is not None
-            else confidence_threshold
-        )
-        self.hand_confidence_threshold = (
-            hand_confidence_threshold if hand_confidence_threshold is not None
-            else confidence_threshold
-        )
 
         # Reprojection-outlier and view-combination settings (see class docstring).
         self.reprojection_error_threshold = reprojection_error_threshold
@@ -304,13 +290,6 @@ class Pose3DProjector:
         self.FACE_LANDMARK_INDICES = list(self.skeleton.face_indices)
         self.HAND_LANDMARK_INDICES = list(self.skeleton.hand_indices)
         self.BODY_LANDMARK_INDICES = list(self.skeleton.body_indices)
-
-        # Per-keypoint threshold array: body value everywhere, overridden on the
-        # face and hand indices.
-        n_kp = self.skeleton.num_landmarks
-        self._per_kp_threshold = np.full(n_kp, self.confidence_threshold)
-        self._per_kp_threshold[self.FACE_LANDMARK_INDICES] = self.face_confidence_threshold
-        self._per_kp_threshold[self.HAND_LANDMARK_INDICES] = self.hand_confidence_threshold
 
         self.cameras = self._load_calibration()
         logger.info("Loaded calibration for %d cameras", len(self.cameras))
@@ -418,7 +397,6 @@ class Pose3DProjector:
         points_2d: np.ndarray,
         cameras: List[CameraCalibration],
         confidences: np.ndarray,
-        kp_confidence_threshold: Optional[float] = None,
     ) -> Tuple[np.ndarray, float]:
         """Triangulate one point across views.
 
@@ -430,9 +408,6 @@ class Pose3DProjector:
             Views, aligned with ``points_2d`` and ``confidences``.
         confidences : ndarray, shape (n_cameras,)
             Per-view 2D confidence.
-        kp_confidence_threshold : float, optional
-            Hard-gate threshold for this keypoint; defaults to
-            ``confidence_threshold``. Ignored under soft weighting.
 
         Returns
         -------
@@ -442,14 +417,11 @@ class Pose3DProjector:
         mean_confidence : float
             Mean confidence of contributing views.
         """
-        threshold = (
-            kp_confidence_threshold if kp_confidence_threshold is not None
-            else self.confidence_threshold
-        )
-
         if self.soft_weighting:
             return self._triangulate_soft(points_2d, cameras, confidences)
-        return self._triangulate_gated(points_2d, cameras, confidences, threshold)
+        return self._triangulate_gated(
+            points_2d, cameras, confidences, self.confidence_threshold
+        )
 
     def _triangulate_soft(
         self,
@@ -649,20 +621,13 @@ class Pose3DProjector:
         confidences_3d = np.zeros(n_keypoints)
         reprojection_errors = np.zeros((n_keypoints, n_cameras))
 
-        # Triangulate each keypoint independently, using its group's confidence
-        # threshold (body/face/hand) and recording the per-view reprojection
-        # error for the quality metrics.
+        # Triangulate each keypoint independently, recording the per-view
+        # reprojection error for the quality metrics.
         for kp in range(n_keypoints):
             points_2d = frame_data[:, kp, :2]
             confidences_2d = frame_data[:, kp, 2]
-            threshold = (
-                self._per_kp_threshold[kp]
-                if kp < len(self._per_kp_threshold)
-                else self.confidence_threshold
-            )
             point_3d, mean_conf = self.triangulate_point_dlt(
-                points_2d, cameras, confidences_2d,
-                kp_confidence_threshold=threshold,
+                points_2d, cameras, confidences_2d
             )
             reprojection_errors[kp] = self.compute_reprojection_error(
                 point_3d, points_2d, cameras, confidences_2d
