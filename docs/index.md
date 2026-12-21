@@ -6,7 +6,7 @@
   </a>
 </p>
 
-**Multi-camera 3D pose estimation pipeline for naturalistic behavioural and neuroscience applications.**
+**Multi-camera 3D pose estimation designed for wearable brain imaging.**
 
 CamKit3D turns a set of USB webcams into a markerless motion-capture system. It handles: recording, temporal synchronisation, 2D pose estimation, triangulation, analysis and visualisation.
 
@@ -17,7 +17,7 @@ The code can be used as a stand-alone package or integrated alongside wearable b
 ---
 
 ## Getting Started
-**- Buy webcams**. Worth considering a wide field of view — essential for smaller rooms.
+**- Buy webcams**. Worth considering a wide field of view for smaller magnetically shielded rooms.
 
 **- Connect them to your computer**. Plug them in, but spread them across USB controllers. Putting every camera onto one controller causes lots of dropped frames.
 
@@ -37,9 +37,9 @@ which will check your current setup for motion capture readiness. See [Camera ch
 
 Measure the size of one black square — you'll need this for calibration.
 
-**- Perform a calibration**. Full guide: [camkit3D calibration docs](https://github.com/neurofractal/camkit3D/blob/main/docs/calibration.md)
+**- Perform a calibration**. Use Anipose or Freemocap. Full guide: [camkit3D calibration docs](https://github.com/neurofractal/camkit3D/blob/main/docs/calibration.md).
 
-**- End-to-End Pipeline**. Try to follow the [End-to-end Walkthrough](tutorials/end-to-end.md).
+**- End-to-End Pipeline**. Follow the [End-to-end Walkthrough](tutorials/end-to-end.md).
 
 ## What CamKit3D does
 
