@@ -9,7 +9,7 @@ Sync writes everything to ``<trial>/sync/``, with its quality-control files in
         sync/
             camera_<id>_synchronized.mp4
             frame_mappings_to_ideal_fps.npz
-            camera_<id>_timestamps_corrected.npy
+            time.tsv / time.json                one row per synced frame (time_table)
             timestamp_correction.json
             synced_frame_times.npy / .txt       sync_to_trigger
             qc/
@@ -17,7 +17,10 @@ Sync writes everything to ``<trial>/sync/``, with its quality-control files in
                 synchronized_tiled.mp4
 
 Older trials keep their videos in ``synchronized_videos/`` and the other files
-in the trial folder itself. Code that writes uses :func:`sync_dir` and
+in the trial folder itself; a time table rebuilt for such a trial goes beside its
+frame mappings, in the trial folder. Older trials may also still contain
+``camera_<id>_timestamps_corrected.npy``: it isn't needed any more and is never
+deleted automatically. Code that writes uses :func:`sync_dir` and
 :func:`sync_qc_dir`; code that reads uses the ``find_*`` functions, which accept
 both layouts. Nothing here moves or creates files.
 
@@ -39,6 +42,8 @@ LEGACY_SYNC_VIDEO_DIRS = ("synchronized_videos", "synchronised_videos")
 LEGACY_SYNC_PLOTS_DIR = "synchronization_plots"
 FRAME_MAPPINGS_NAME = "frame_mappings_to_ideal_fps.npz"
 SYNCED_FRAME_TIMES_NAME = "synced_frame_times"      # .npy and .txt
+TIME_TABLE_NAME = "time.tsv"
+TIME_META_NAME = "time.json"
 
 _VIDEO_EXTS = (".mp4", ".avi", ".mov")
 
@@ -104,3 +109,18 @@ def find_frame_mappings(trial: Union[str, Path]) -> Path:
         logger.debug("Using frame mappings from the older layout: %s", old)
         return old
     raise FileNotFoundError(f"No {FRAME_MAPPINGS_NAME} found. Looked in: {new}, {old}")
+
+
+def find_time_table(trial: Union[str, Path]) -> Path:
+    """A trial's ``time.tsv``, in the new or the old layout.
+
+    Returns ``sync/time.tsv`` if there is one, else ``<trial>/time.tsv``. Raises
+    ``FileNotFoundError`` naming both places if there is neither.
+    """
+    new = sync_dir(trial) / TIME_TABLE_NAME
+    old = Path(trial) / TIME_TABLE_NAME
+    if new.is_file():
+        return new
+    if old.is_file():
+        return old
+    raise FileNotFoundError(f"No {TIME_TABLE_NAME} found. Looked in: {new}, {old}")

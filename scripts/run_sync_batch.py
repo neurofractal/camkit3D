@@ -25,6 +25,7 @@ Usage
     python run_sync_batch.py /path/to/recordings --fps 60 --workers 4 --max-diff 50
     python run_sync_batch.py /path/to/recordings --no-plots
     python run_sync_batch.py /path/to/recordings --fps 29.5 --quiet
+    python run_sync_batch.py /path/to/recordings --rebuild-time [--overwrite]
 
 Arguments
 ---------
@@ -37,10 +38,15 @@ Arguments
     --no-plots      Skip plot generation
     --show-plots    Show plots interactively (default: False when batching)
     --quiet         Don't print each folder's synchronisation summary (verdicts are still listed)
+    --rebuild-time  Don't synchronise: (re)build time.tsv / time.json for every subfolder that has
+                    already been synced (frame mappings + camera_*_timestamps.npy). Needs no
+                    raw_videos/ and never touches the videos. Exits non-zero if any folder fails
+    --overwrite     With --rebuild-time, replace existing time tables (default: skip them)
 
-Everything is written to sync/ inside each folder: the synchronised videos, frame mappings and
-corrected timestamps, with a sync_report.png (PASSED / CAUTION) in sync/qc/. After the
-progress table, each folder's synchronisation summary is printed, then a list of verdicts.
+Everything is written to sync/ inside each folder: the synchronised videos, the frame mappings,
+timestamp_correction.json and the time table (time.tsv / time.json: one row per synced frame),
+with a sync_report.png (PASSED / CAUTION) in sync/qc/. After the progress table, each folder's
+synchronisation summary is printed, then a list of verdicts.
 """
 
 import argparse
@@ -64,6 +70,8 @@ except ImportError:
 
 try:
     from camkit3d.sync import synchronize_videos_to_ideal_fps, plot_sync_results, print_sync_summary
+    from camkit3d.paths import FRAME_MAPPINGS_NAME, TIME_TABLE_NAME, find_frame_mappings
+    from camkit3d.time_table import read_time_table, rebuild_time_table
 except ImportError as e:
     sys.exit(
         f"[ERROR] Could not import camkit3d.sync: {e}\n"
@@ -583,6 +591,112 @@ def run_batch(
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# --rebuild-time: time tables for folders that have already been synced
+# ═══════════════════════════════════════════════════════════════════════════
+
+def discover_synced_folders(root: Path) -> tuple[list[Path], list[tuple[Path, str]]]:
+    """Subfolders of *root* with frame mappings and camera_*_timestamps.npy (no videos needed)."""
+    valid, skipped = [], []
+    for folder in sorted(p for p in root.iterdir() if p.is_dir() and not _is_macos_tempfile(p)):
+        try:
+            find_frame_mappings(folder)
+        except FileNotFoundError:
+            skipped.append((folder, "not synced (no frame_mappings_to_ideal_fps.npz)"))
+            continue
+        if not any(not _is_macos_tempfile(t) for t in folder.glob("camera_*_timestamps.npy")):
+            skipped.append((folder, "no camera_*_timestamps.npy files found"))
+            continue
+        valid.append(folder)
+    return valid, skipped
+
+
+def rebuild_one(folder: Path, overwrite: bool) -> dict:
+    """Rebuild one folder's time table; summarise it for the results table."""
+    out = {"folder": folder, "ok": False, "status": "", "error": ""}
+    try:
+        existed = (find_frame_mappings(folder).parent / TIME_TABLE_NAME).exists()
+        tsv, _ = rebuild_time_table(folder, overwrite=overwrite)
+        out["status"] = ("skipped (exists)" if existed and not overwrite
+                         else "replaced" if existed else "written")
+        columns, meta = read_time_table(tsv)
+        cams = meta["cameras"]
+        out.update(
+            ok=True, tsv=tsv, cameras=cams, frames=meta["n_frames"],
+            dejittered=meta["dejitter"]["applied"], trigger=meta["trigger"]["available"],
+            repeats={c: int(columns[f"cam{c}_is_repeat"].sum()) for c in cams},
+        )
+    except Exception as exc:
+        out["status"] = "error"
+        out["error"] = str(exc)
+        out["traceback"] = traceback.format_exc()
+    return out
+
+
+def run_rebuild_time(root_dir: Path, overwrite: bool = False) -> list[dict]:
+    folders, skipped = discover_synced_folders(root_dir)
+    if skipped:
+        print(f"\n⚠  {len(skipped)} subfolder(s) skipped:\n")
+        for folder, reason in skipped:
+            print(f"  ✗  {folder.name}/")
+            print(f"     └─ {reason}")
+        print()
+    if not folders:
+        sys.exit(f"[ERROR] No synced folders found under {root_dir}\n"
+                 f"        Expected: <subfolder>/[sync/]{FRAME_MAPPINGS_NAME} + camera_*_timestamps.npy")
+
+    print(f"✓  Rebuilding time tables for {len(folders)} synced folder(s) under: {root_dir}\n")
+    results = [rebuild_one(f, overwrite) for f in folders]
+
+    def yes_no(flag):
+        return "yes" if flag else "no"
+
+    def repeats(r):
+        return "  ".join(f"cam{c}: {n}" for c, n in r["repeats"].items())
+
+    if HAS_RICH:
+        tbl = Table(box=box.SIMPLE_HEAVY, expand=True,
+                    title=f"[bold]Rebuild time tables  —  {len(folders)} folders[/bold]")
+        tbl.add_column("", width=2, no_wrap=True)
+        tbl.add_column("Folder", ratio=3, no_wrap=True)
+        tbl.add_column("Status", ratio=2, no_wrap=True)
+        tbl.add_column("Cameras", ratio=2, no_wrap=True)
+        tbl.add_column("Frames", justify="right", no_wrap=True)
+        tbl.add_column("Dejittered", no_wrap=True)
+        tbl.add_column("Trigger", no_wrap=True)
+        tbl.add_column("Repeats", ratio=4, no_wrap=True)
+        for r in results:
+            name = r["folder"].name
+            if r["ok"]:
+                style = "dim" if r["status"].startswith("skipped") else "green"
+                tbl.add_row(STATE_ICON["done"], f"[{style}]{name}[/{style}]", f"[{style}]{r['status']}[/{style}]",
+                            ", ".join(map(str, r["cameras"])), str(r["frames"]), yes_no(r["dejittered"]),
+                            yes_no(r["trigger"]), repeats(r))
+            else:
+                tbl.add_row(STATE_ICON["error"], f"[red]{name}[/red]", "[red]error[/red]",
+                            "", "", "", "", f"[red]{r['error'][:100]}[/red]")
+        Console().print(tbl)
+    else:
+        for r in results:
+            if r["ok"]:
+                print(f"[{r['status']:>16}] {r['folder'].name}  cameras {r['cameras']}  {r['frames']} frames  "
+                      f"dejittered {yes_no(r['dejittered'])}  trigger {yes_no(r['trigger'])}  "
+                      f"repeats {repeats(r)}")
+            else:
+                print(f"[{'ERROR':>16}] {r['folder'].name}  {r['error']}")
+
+    err = [r for r in results if not r["ok"]]
+    print("\n" + "═" * 60)
+    print(f"  Time tables:  {len(results) - len(err)} succeeded,  {len(err)} failed")
+    print("═" * 60)
+    if err:
+        print("\nFailed folders:")
+        for r in err:
+            print(f"  • {r['folder'].name}:  {r['error']}")
+        print()
+    return results
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # CLI
 # ═══════════════════════════════════════════════════════════════════════════
 
@@ -605,11 +719,19 @@ def parse_args():
     p.add_argument("--no-plots",   action="store_true",                help="Skip plot generation")
     p.add_argument("--show-plots", action="store_true",                help="Show plots interactively")
     p.add_argument("--quiet",      action="store_true",                help="Don't print each folder's summary")
+    p.add_argument("--rebuild-time", action="store_true",
+                   help="Don't sync: (re)build time.tsv / time.json for already-synced subfolders")
+    p.add_argument("--overwrite",  action="store_true",                help="With --rebuild-time, replace existing tables")
     return p.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
+    if args.rebuild_time:
+        results = run_rebuild_time(args.root_dir, overwrite=args.overwrite)
+        sys.exit(1 if any(not r["ok"] for r in results) else 0)
+    if args.overwrite:
+        sys.exit("[ERROR] --overwrite only applies with --rebuild-time")
     if args.show_plots:
         matplotlib.use("TkAgg")
     run_batch(

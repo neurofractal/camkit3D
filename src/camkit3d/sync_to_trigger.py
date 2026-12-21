@@ -34,6 +34,7 @@ from pathlib import Path
 import numpy as np
 
 from camkit3d.paths import SYNCED_FRAME_TIMES_NAME, find_frame_mappings, sync_dir
+from camkit3d.time_table import trigger_T0
 
 
 def correct_trial_time(trial_folder) -> np.ndarray:
@@ -75,8 +76,7 @@ def correct_trial_time(trial_folder) -> np.ndarray:
     camera_time = np.load(mapping_file)["ideal_times"]
 
     # T0: the start trigger in Camera time, midpoint of the before/after readings (ns)
-    before_ns, after_ns = events["trigger_start_ns"]
-    T0 = (before_ns + after_ns) / 2 / 1e9
+    T0 = trigger_T0(trial_folder)
 
     trigger_time = camera_time - T0
 

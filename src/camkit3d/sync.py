@@ -39,6 +39,7 @@ License: GNU General Public License v3, 2026
 
 from pathlib import Path
 import math
+import os
 import re
 from typing import Dict, Tuple, List, Optional
 
@@ -49,6 +50,7 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 
 from camkit3d.paths import FRAME_MAPPINGS_NAME, QC_DIRNAME, SYNC_DIRNAME, find_sync_videos_dir, sync_dir
+from camkit3d.time_table import build_time_table, recording_clock, trigger_T0, write_time_table
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -488,9 +490,10 @@ def synchronize_videos_to_ideal_fps(
        camera's timestamps (similar to LSL), removing the variable USB delay so
        they reflect when frames were actually captured (see
        :func:`correct_frame_timestamps`).
-       Saves ``camera_<id>_timestamps_corrected.npy`` and
-       ``timestamp_correction.json`` in the output folder; raw files are kept.
-       Applied to all cameras or none, so they share one time base.
+       Saves ``timestamp_correction.json`` (the per-camera summary) in the
+       output folder; the corrected times themselves are kept in ``time.tsv``
+       (step 5b) and the raw files are untouched. Applied to all cameras or
+       none, so they share one time base.
 
     2. **Find the common time window** - The overlap region is defined as
        ``[max(start times), min(end times)]`` across all cameras.  Only this
@@ -509,6 +512,11 @@ def synchronize_videos_to_ideal_fps(
     5. **Write synchronised videos** - New MP4 files are written where frame
        *n* of every camera corresponds to the same ideal time point.  The
        frame mapping is saved beside them as ``frame_mappings_to_ideal_fps.npz``.
+
+    5b. **Write the time table** - ``time.tsv`` (one row per synced frame: its
+       time, its time since the start trigger, and each camera's source frame,
+       capture time, offset and whether it is a repeat) and ``time.json`` (the
+       single values) beside the frame mappings (see :mod:`camkit3d.time_table`).
 
     6. **Verify & report** - Output videos are re-opened and their frame
        count, duration, frame rate and resolution are checked
@@ -548,7 +556,8 @@ def synchronize_videos_to_ideal_fps(
     results : dict
         Keys include ``'frame_count'``, ``'ideal_times'``, ``'sync_metrics'``,
         ``'frame_mappings'``, ``'timestamps_original'``, ``'output_files'``,
-        and more - everything needed by the plotting functions.
+        ``'time_table'`` (path to ``time.tsv``, or None if it couldn't be
+        written) and more - everything needed by the plotting functions.
     """
     trial_folder = Path(trial_folder)
     raw_dir = trial_folder / raw_videos_subdir
@@ -589,7 +598,6 @@ def synchronize_videos_to_ideal_fps(
             corrected_used = True
             for cam_id in camera_ids:
                 timestamps[cam_id] = corrections[cam_id]["corrected"]
-                np.save(out_dir / f"camera_{cam_id}_timestamps_corrected.npy", timestamps[cam_id])
             log("done")
         else:
             failed = ", ".join(str(cid) for cid, c in corrections.items() if not c["applied"])
@@ -734,6 +742,24 @@ def synchronize_videos_to_ideal_fps(
         **{f"cam_{cid}_indices": frame_maps[cid] for cid in camera_ids},
     )
 
+    # -- 9b. Time table (time.tsv / time.json) beside the frame mappings ------
+    # A failure here must not lose the sync: it is logged and time_table is None
+    try:
+        clock_name, clock_source = recording_clock(trial_folder)
+        columns, meta = build_time_table(
+            ideal_times, frame_maps, timestamps, target_fps,
+            global_start=global_start, global_end=global_end,
+            dejitter={"applied": corrected_used, "cameras": corrections} if corrections else None,
+            T0_clock_s=trigger_T0(trial_folder), clock_name=clock_name, clock_source=clock_source,
+            source_files={"frame_mappings": Path(os.path.relpath(npz_path, trial_folder)).as_posix(),
+                          "timestamps": [f"camera_{cid}_timestamps.npy" for cid in camera_ids]},
+        )
+        time_table_path, _ = write_time_table(out_dir, columns, meta)
+        time_table = str(time_table_path)
+    except Exception as e:
+        log(f"  ⚠ Could not write the time table (time.tsv / time.json): {e}")
+        time_table = None
+
     # -- 10. Verify output videos ----------------------------------------------
     output_check = verify_synced_videos(
         output_paths, expected_frames=num_ideal_frames,
@@ -763,6 +789,7 @@ def synchronize_videos_to_ideal_fps(
         "verification":        verification,
         "output_check":        output_check,
         "mapping_file":        str(npz_path),
+        "time_table":          time_table,
         # timestamps used for synchronisation (corrected when the correction was applied)
         "timestamps_original": timestamps,
         "timestamps_raw":      timestamps_raw,

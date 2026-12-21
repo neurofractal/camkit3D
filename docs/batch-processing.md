@@ -17,8 +17,8 @@ python scripts/run_sync_batch.py /path/to/recordings --fps 30 --workers 4
 
 It scans each subfolder for `camera_*_timestamps.npy` files plus a
 `raw_videos/` folder of `.avi`/`.mp4` videos, skips any that don't match (with a
-reason), then writes synchronised videos to `sync/` in each valid trial, with a
-sync report in `sync/qc/`. The live table
+reason), then writes synchronised videos and the time table (`time.tsv` /
+`time.json`) to `sync/` in each valid trial, with a sync report in `sync/qc/`. The live table
 shows per-folder frame progress, current phase, and elapsed time; a final
 summary reports how many folders succeeded, failed, or were skipped.
 
@@ -28,6 +28,8 @@ summary reports how many folders succeeded, failed, or were skipped.
 | `--max-diff` | `50.0` | Max allowed inter-camera time difference (ms) |
 | `--workers` | `cpu_count // 2` | Folders processed in parallel |
 | `--no-plots` | off | Skip QC plot generation |
+| `--rebuild-time` | off | Don't sync: build `time.tsv` / `time.json` for folders that are already synced (frame mappings + timestamps; no videos needed, videos untouched). Exits non-zero if any folder fails |
+| `--overwrite` | off | With `--rebuild-time`, replace existing time tables (default: skip them) |
 
 ## 2. Batch 2D pose — `run_pose_batch.py`
 

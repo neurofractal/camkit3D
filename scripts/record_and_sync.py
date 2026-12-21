@@ -155,6 +155,7 @@ Examples:
         print("=" * 60)
         print(f"Recording folder:     {trial_dir}")
         print(f"Synchronized videos:  {sync_dir(trial_dir)}")
+        print(f"Time table:           {results.get('time_table') or 'not written (see the log above)'}")
         print(f"Plots:                {sync_qc_dir(trial_dir)}")
         print("=" * 60 + "\n")
 

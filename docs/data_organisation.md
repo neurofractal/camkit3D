@@ -51,8 +51,9 @@ recordings/2026-02-06_14-54-43/
     ├── camera_1_synchronized.mp4
     ├── camera_2_synchronized.mp4
     ├── frame_mappings_to_ideal_fps.npz       <- ideal_times + per-camera source-frame indices
-    ├── camera_*_timestamps_corrected.npy     <- dejittered timestamps (raw files kept)
-    ├── timestamp_correction.json             <- per-camera correction summary
+    ├── time.tsv                              <- one row per synced frame: its time, and how each camera's image was chosen
+    ├── time.json                             <- single values for time.tsv: frame 0 on the clock, trigger, dejitter, columns
+    ├── timestamp_correction.json             <- per-camera dejitter summary
     ├── synced_frame_times.npy / .txt         <- optional: seconds since the start trigger (`correct_trial_time`)
     └── qc/
         ├── sync_report.png                   <- PASSED / CAUTION report: timestamps, jitter, lost frames
@@ -63,6 +64,40 @@ After this stage every synchronised video has an **identical frame count**, so
 frame *n* means the same time point in all cameras. `frame_mappings_to_ideal_fps.npz`
 records exactly which raw frame was chosen for each output frame, so the mapping
 is fully reproducible.
+
+`time.tsv` is the same information as a plain table that opens in any
+spreadsheet, MATLAB (`readtable(..., 'FileType', 'text', 'Delimiter', '\t')`)
+or Python. Row *n* is synced frame *n*. It is tab-separated, every float is written
+to 6 decimals, and missing values are `NaN`. All times are in seconds:
+
+| Column | Meaning |
+| --- | --- |
+| `frame` | Synced frame index, 0 … N−1 |
+| `time_s` | Seconds since synced frame 0 (`frame / target_fps`) |
+| `trigger_time_s` | Seconds since the DataPixx start trigger: negative before it, `NaN` on every row if there was no trigger |
+| `cam<id>_source_frame` | Raw video frame that camera contributed |
+| `cam<id>_capture_time_s` | That raw frame's time as sync used it (dejittered if applied), on the same zero as `time_s` |
+| `cam<id>_offset_s` | `capture_time_s − time_s`: how far that camera's image is from the ideal frame time |
+| `cam<id>_is_repeat` | 1 if the camera had no new image (same raw frame as the row before) |
+
+The four `cam<id>_` columns repeat for each camera. `time.json` holds
+`frame0_clock_s` (synced frame 0 on the recording clock: clock time =
+`time_s + frame0_clock_s`), the trigger (`trigger.at_time_s`, on the `time_s`
+axis), the dejitter summary and a description of every column. To get a trial's
+times in Python:
+
+```python
+from camkit3d.time_table import load_trial_time
+
+t = load_trial_time(trial)                    # time_s
+t = load_trial_time(trial, "trigger_time_s")  # seconds since the start trigger
+```
+
+Trials synced before the time table existed can get one without re-syncing:
+`python scripts/run_sync_batch.py <root> --rebuild-time` (it adds `time.tsv` and
+`time.json` beside each trial's frame mappings and changes nothing else). Older
+trials may still contain `camera_*_timestamps_corrected.npy`: it isn't needed any
+more and is never deleted automatically.
 
 ---
 
@@ -207,7 +242,8 @@ recordings/
     ├── metadata.txt                        [1]
     ├── sync/                               [2] camera_<id>_synchronized.mp4
     │   ├── frame_mappings_to_ideal_fps.npz
-    │   ├── camera_<id>_timestamps_corrected.npy, timestamp_correction.json
+    │   ├── time.tsv, time.json
+    │   ├── timestamp_correction.json
     │   ├── synced_frame_times.npy / .txt
     │   └── qc/                                  sync_report.png, synchronized_tiled.mp4
     ├── pose2d/mediapipe-pose/              [3]
