@@ -104,7 +104,8 @@ def process_video_worker(
     if not cap.isOpened():
         raise ValueError(f"Could not open video: {video_path}")
 
-    fps = int(cap.get(cv2.CAP_PROP_FPS))
+    fps = float(cap.get(cv2.CAP_PROP_FPS))  # float: keeps e.g. 29.5
+    backend.fps = fps or None
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))

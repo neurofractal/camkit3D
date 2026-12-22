@@ -145,7 +145,8 @@ class PoseProcessor:
             min_tracking_confidence: MediaPipe: minimum confidence for tracking (0.0-1.0)
             model_complexity: MediaPipe: model complexity (0, 1, or 2, higher = more accurate)
             enable_segmentation: MediaPipe: whether to generate segmentation mask
-            smooth_landmarks: MediaPipe: whether to apply temporal smoothing
+            smooth_landmarks: MediaPipe: kept for older settings; MediaPipe now
+                              always smooths across frames, so False has no effect
             max_workers: Max parallel camera workers. Defaults to min(n_cameras, cpu_count).
                          Set to 1 to disable parallelism.
             backend: Pose model to use; see camkit3d.pose2d.available_backends().
@@ -211,13 +212,16 @@ class PoseProcessor:
 
     @property
     def pose(self):
-        """MediaPipe Pose instance, created on first use (kept for older code)."""
+        """Loaded MediaPipe backend, created on first use (kept for older code).
+
+        MediaPipe removed the old ``mp.solutions.pose.Pose`` object this used to
+        return. This now returns a :class:`MediaPipeBackend`: call
+        ``predict(frame_bgr)`` on it instead of ``process(frame_rgb)``.
+        """
         if self._pose is None:
-            import mediapipe as mp
-            self._pose = mp.solutions.pose.Pose(
-                static_image_mode=False,
-                **self._pose_config,
-            )
+            from .backends.mediapipe import MediaPipeBackend
+            self._pose = MediaPipeBackend(**self._pose_config)
+            self._pose.setup()
         return self._pose
 
     def _prepare_output(self, save_labeled_videos: bool) -> None:

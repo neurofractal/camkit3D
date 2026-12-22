@@ -57,6 +57,9 @@ class PoseBackend:
 
     def __init__(self, **settings):
         self.settings = dict(settings)
+        # Frame rate of the video being processed, set by the runner before the
+        # first predict(). Models that track over time can use it for timestamps.
+        self.fps: float | None = None
 
     @property
     def skeleton(self) -> PoseDefinition:
