@@ -5,6 +5,7 @@ Records from multiple cameras, synchronizes them, and outputs metrics/plots.
 """
 
 import argparse
+import os
 import time
 import sys
 from pathlib import Path
@@ -12,6 +13,42 @@ from pathlib import Path
 from camkit3d.paths import sync_dir, sync_qc_dir
 from camkit3d.recorder import MultiCamRecorder
 from camkit3d.sync import synchronize_videos_to_ideal_fps, plot_sync_results, plot_sync_summary_stats
+
+
+def find_cameras(max_index=10, max_misses=3):
+    """Return the OpenCV indices of every camera that opens and delivers a frame.
+
+    Scans upward from 0 and stops after ``max_misses`` indices in a row fail
+    (indices can have gaps, e.g. on Linux each camera often takes two nodes).
+    """
+    import cv2
+    try:
+        cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_SILENT)
+    except AttributeError:
+        pass
+    # The capture backends print their own errors for missing indices; hide them.
+    sys.stderr.flush()
+    saved_stderr = os.dup(2)
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, 2)
+    found, misses = [], 0
+    try:
+        for idx in range(max_index):
+            cap = cv2.VideoCapture(idx)
+            ok = cap.isOpened() and cap.read()[0]
+            cap.release()
+            if ok:
+                found.append(idx)
+                misses = 0
+            else:
+                misses += 1
+                if misses >= max_misses:
+                    break
+    finally:
+        os.dup2(saved_stderr, 2)
+        os.close(saved_stderr)
+        os.close(devnull)
+    return found
 
 
 def countdown(seconds):
@@ -29,7 +66,7 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  python record_and_sync.py 10           # Record for 10 seconds
+  python record_and_sync.py 10           # Record for 10 seconds from every camera found
   python record_and_sync.py 30 --fps 60  # Record for 30 seconds at 60 FPS
   python record_and_sync.py 5 --cameras 0 1  # Use only cameras 0 and 1
         """,
@@ -37,10 +74,10 @@ Examples:
 
     parser.add_argument("duration", type=float, help="Recording duration in seconds")
     parser.add_argument(
-        "--cameras", type=int, nargs="+", default=[0, 1, 2],
-        help="Camera IDs to use (default: 0 1 2)",
+        "--cameras", type=int, nargs="+", default=None,
+        help="Camera IDs to use (default: every camera that can be opened)",
     )
-    parser.add_argument("--fps", type=int, default=30, help="Recording frame rate (default: 30)")
+    parser.add_argument("--fps", type=float, default=30.0, help="Recording frame rate, non-integer allowed e.g. 29.5 (default: 30)")
     parser.add_argument("--width", type=int, default=1280, help="Camera resolution width (default: 1280)")
     parser.add_argument("--height", type=int, default=720, help="Camera resolution height (default: 720)")
     parser.add_argument(
@@ -55,6 +92,14 @@ Examples:
 
     args = parser.parse_args()
 
+    if args.cameras is None:
+        print("Looking for cameras...")
+        args.cameras = find_cameras()
+        if not args.cameras:
+            print("✗ No cameras found. Exiting.")
+            return 1
+        print(f"Found {len(args.cameras)} camera(s): {args.cameras}")
+
     # Print header
     print("\n" + "=" * 60)
     print("MULTI-CAMERA RECORDING AND SYNCHRONIZATION")
@@ -62,7 +107,7 @@ Examples:
     print(f"Duration:     {args.duration:.1f} seconds")
     print(f"Cameras:      {args.cameras}")
     print(f"Resolution:   {args.width}x{args.height}")
-    print(f"FPS:          {args.fps}")
+    print(f"FPS:          {args.fps:g}")
     print(f"Output dir:   {args.output_dir}")
     print("=" * 60 + "\n")
 
