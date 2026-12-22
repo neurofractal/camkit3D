@@ -158,7 +158,7 @@ def _column_descriptions(cameras) -> dict:
 def build_time_table(ideal_times, frame_maps, used_times, target_fps, *,
                      global_start, global_end, dejitter=None, T0_clock_s=None,
                      clock_name="unknown", clock_source=None,
-                     source_files=None) -> Tuple[Dict[str, np.ndarray], dict]:
+                     source_files=None, grid=None) -> Tuple[Dict[str, np.ndarray], dict]:
     """Return ``(columns, meta)``: the content of ``time.tsv`` and ``time.json``.
 
     Parameters
@@ -179,6 +179,10 @@ def build_time_table(ideal_times, frame_maps, used_times, target_fps, *,
         Clock of the timestamps (:func:`recording_clock`).
     source_files : dict or None
         Files the table was built from, relative to the trial folder.
+    grid : dict or None
+        How sync placed its ticks (``grid_alignment``, ``grid_shift_s``, ...).
+        None means the ticks started on the first frame of the last camera to
+        start (syncs made before ``grid_alignment`` existed).
 
     Returns
     -------
@@ -235,6 +239,7 @@ def build_time_table(ideal_times, frame_maps, used_times, target_fps, *,
         "frame0_clock_s": frame0,
         "global_start_s": float(global_start),
         "global_end_s": float(global_end),
+        "grid": grid or {"grid_alignment": "first_frame", "grid_shift_s": 0.0},
         "dejitter": _dejitter_summary(dejitter),
         "trigger": {"available": T0_clock_s is not None, "at_time_s": at_time_s,
                     "T0_clock_s": T0_clock_s, "method": TRIGGER_METHOD},
@@ -364,6 +369,8 @@ def rebuild_time_table(trial_folder, *, overwrite: bool = False) -> Tuple[Path, 
         ideal_times = m["ideal_times"]
         target_fps = float(m["target_fps"])
         global_start, global_end = float(m["global_start"]), float(m["global_end"])
+        # Syncs made before grid_alignment existed started on the first frame.
+        grid = json.loads(str(m["grid"])) if "grid" in m.files else None
         cameras = sorted(int(_CAM_RE.match(k).group(1)) for k in m.files if _CAM_RE.match(k))
         saved = {c: m[f"cam_{c}_indices"] for c in cameras}
     if not cameras:
@@ -430,7 +437,7 @@ def rebuild_time_table(trial_folder, *, overwrite: bool = False) -> Tuple[Path, 
     clock_name, clock_source = recording_clock(trial_folder)
     columns, meta = build_time_table(
         ideal_times, saved, used, target_fps,
-        global_start=global_start, global_end=global_end, dejitter=dejitter,
+        global_start=global_start, global_end=global_end, dejitter=dejitter, grid=grid,
         T0_clock_s=trigger_T0(trial_folder), clock_name=clock_name, clock_source=clock_source,
         source_files={"frame_mappings": _rel(mapping_file, trial_folder),
                       "timestamps": [f"camera_{c}_timestamps.npy" for c in cameras]},

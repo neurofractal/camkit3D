@@ -38,6 +38,7 @@ License: GNU General Public License v3, 2026
 """
 
 from pathlib import Path
+import json
 import math
 import os
 import re
@@ -468,6 +469,57 @@ def verify_synced_videos(
     return {"per_camera": per, "checks": checks, "all_ok": not problems, "problems": problems}
 
 
+GRID_ALIGNMENTS = ("centre", "first_frame")
+
+
+def _centred_grid(timestamps: Dict, global_start: float, global_end: float,
+                  frame_duration: float) -> Tuple[np.ndarray, Dict]:
+    """Ideal ticks placed in the middle of the cameras' frame times.
+
+    Each camera's frames sit at a fixed position ("phase") within the output
+    frame. If the ticks fall on one camera (the old behaviour: the first frame
+    of the last camera to start), a camera sitting just past half a frame away
+    is matched to its frame on the far side of each tick, so frames nearly a
+    whole frame apart end up paired although a much closer one exists. Placing
+    each tick at the centre of the tightest group the cameras form keeps every
+    camera within half a frame of the tick, on the correct side, so the paired
+    frames are never further apart than the cameras really are.
+
+    Returns ``(ideal_times, info)``; ``info`` holds the shift of the ticks from
+    ``global_start`` (always within +-half a frame), the cameras' spread and
+    each camera's offset from the ticks.
+    """
+    P = frame_duration
+    cams = list(timestamps)
+    phase = {}
+    for c in cams:
+        t = np.asarray(timestamps[c], dtype=np.float64)
+        ang = 2 * np.pi * (((t - global_start) % P) / P)
+        phase[c] = (np.angle(np.mean(np.exp(1j * ang))) / (2 * np.pi) * P) % P
+    p = np.sort(np.array(list(phase.values())))
+    gaps = np.r_[np.diff(p), p[0] + P - p[-1]]
+    k = int(np.argmax(gaps))                     # the largest empty stretch...
+    centre = (p[0] + p[-1]) / 2 if k == len(p) - 1 else (p[k + 1] + p[k] + P) / 2
+    shift = (centre + P / 2) % P - P / 2         # ...and the middle of the rest
+    offsets = {c: (phase[c] - shift + P / 2) % P - P / 2 for c in cams}   # frame - tick
+
+    # Keep only ticks at which every camera has its matching frame.
+    tol = 0.002
+    g_min = max(float(timestamps[c][0]) - offsets[c] for c in cams) - tol
+    g_max = min(float(timestamps[c][-1]) - offsets[c] for c in cams) + tol
+    t0 = global_start + shift
+    first = t0 + np.ceil((g_min - t0) / P) * P
+    n = int(np.floor((g_max - first) / P)) + 1
+    ideal_times = first + np.arange(max(n, 0)) * P
+    info = {
+        "grid_alignment": "centre",
+        "grid_shift_s": float(shift),
+        "camera_spread_ms": float((P - gaps.max()) * 1e3),
+        "camera_offsets_ms": {str(c): round(float(o) * 1e3, 3) for c, o in offsets.items()},
+    }
+    return ideal_times, info
+
+
 def synchronize_videos_to_ideal_fps(
     trial_folder: str,
     target_fps: float = 30.0,
@@ -477,6 +529,7 @@ def synchronize_videos_to_ideal_fps(
     progress_callback=None,
     correct_timestamps: bool = True,
     verbose: bool = True,
+    grid_alignment: str = "centre",
 ) -> Dict:
     """Synchronise every camera to an ideal clock at *target_fps*.
 
@@ -502,7 +555,12 @@ def synchronize_videos_to_ideal_fps(
 
     3. **Build an ideal timing grid** - A perfect array of timestamps at
        exactly ``1 / target_fps`` spacing is created over the common window.
-       This is the "reference clock" that all cameras are mapped onto.
+       This is the "reference clock" that all cameras are mapped onto. With
+       ``grid_alignment="centre"`` (default) the ticks are placed in the middle
+       of the cameras' frame times (shifted by at most half a frame from the
+       window start), so no camera is matched to a frame on the wrong side of
+       a tick. ``"first_frame"`` starts the ticks on the first frame of the
+       last camera to start (the behaviour before this option existed).
 
     4. **Map real frames to ideal ticks** - For each ideal tick and each camera
        the nearest real frame (by timestamp) is selected.  A single source
@@ -550,6 +608,8 @@ def synchronize_videos_to_ideal_fps(
         Remove variable USB delay from timestamps before syncing (default True).
     verbose : bool
         Print progress to the terminal (default True).
+    grid_alignment : str
+        ``"centre"`` (default) or ``"first_frame"``; see step 3.
 
     Returns
     -------
@@ -618,10 +678,18 @@ def synchronize_videos_to_ideal_fps(
 
 
     # -- 3. Ideal timing grid --------------------------------------------------
+    if grid_alignment not in GRID_ALIGNMENTS:
+        raise ValueError(f"grid_alignment must be one of {GRID_ALIGNMENTS}, not {grid_alignment!r}")
     frame_duration = 1.0 / target_fps
-    num_ideal_frames = int(np.floor((global_end - global_start) / frame_duration)) + 1
-    ideal_times = global_start + np.arange(num_ideal_frames) * frame_duration
-    ideal_times = ideal_times[ideal_times <= global_end]
+    if grid_alignment == "centre":
+        ideal_times, grid_info = _centred_grid(timestamps, global_start, global_end, frame_duration)
+        log(f"  Output grid centred on the cameras (shifted {grid_info['grid_shift_s'] * 1e3:+.1f} ms; "
+            f"cameras span {grid_info['camera_spread_ms']:.1f} ms)")
+    else:
+        num_ideal_frames = int(np.floor((global_end - global_start) / frame_duration)) + 1
+        ideal_times = global_start + np.arange(num_ideal_frames) * frame_duration
+        ideal_times = ideal_times[ideal_times <= global_end]
+        grid_info = {"grid_alignment": "first_frame", "grid_shift_s": 0.0}
     num_ideal_frames = len(ideal_times)
 
 
@@ -739,6 +807,7 @@ def synchronize_videos_to_ideal_fps(
         ideal_times=ideal_times,
         global_start=global_start,
         global_end=global_end,
+        grid=json.dumps(grid_info),
         **{f"cam_{cid}_indices": frame_maps[cid] for cid in camera_ids},
     )
 
@@ -748,7 +817,7 @@ def synchronize_videos_to_ideal_fps(
         clock_name, clock_source = recording_clock(trial_folder)
         columns, meta = build_time_table(
             ideal_times, frame_maps, timestamps, target_fps,
-            global_start=global_start, global_end=global_end,
+            global_start=global_start, global_end=global_end, grid=grid_info,
             dejitter={"applied": corrected_used, "cameras": corrections} if corrections else None,
             T0_clock_s=trigger_T0(trial_folder), clock_name=clock_name, clock_source=clock_source,
             source_files={"frame_mappings": Path(os.path.relpath(npz_path, trial_folder)).as_posix(),
@@ -781,6 +850,7 @@ def synchronize_videos_to_ideal_fps(
         "ideal_times":         ideal_times,
         "global_start":        global_start,
         "global_end":          global_end,
+        "grid":                grid_info,
         "duration":            global_end - global_start,
         "output_dir":          str(out_dir),
         "output_files":        {cid: str(output_paths[cid]) for cid in camera_ids},
@@ -1057,17 +1127,29 @@ def _sync_report_figure(results: Dict, title: str, folder: str = "") -> Tuple[pl
                         zorder=3, rasterized=True)
             shown_max = max(shown_max, float(d.max()) if len(d) else 0.0,
                             float(np.percentile(v, 95)))
-        many = len(pairs) > 3                  # stack the label when boxes are narrow
-        top_y = max(shown_max * (1.32 if many else 1.22), 5.0)
+        # Label style by how much room each box has: 1-3 pairs "median 8.3 ms";
+        # 4-6 pairs stacked; 7+ pairs (e.g. 5 cameras = 10 pairs) just the number,
+        # with "median, ms" said once beside the heading.
+        many = len(pairs) > 3
+        compact = len(pairs) > 6
+        top_y = max(shown_max * (1.18 if compact else 1.32 if many else 1.22), 5.0)
         for j, p in enumerate(pairs):
-            lab = f"median\n{p['median']:.1f} ms" if many else f"median {p['median']:.1f} ms"
-            axr.text(j, top_y * 0.985, lab, ha="center", va="top", fontsize=13, fontweight="bold",
-                     color=_INK, linespacing=1.15)
+            lab = (f"{p['median']:.1f}" if compact else
+                   f"median\n{p['median']:.1f} ms" if many else f"median {p['median']:.1f} ms")
+            axr.text(j, top_y * 0.985, lab, ha="center", va="top", fontsize=12 if compact else 13,
+                     fontweight="bold", color=_INK, linespacing=1.15)
+        if compact:
+            fig.text(fx(xL + 3.0), fy(y_sB), "numbers above the boxes: median, ms", fontsize=12,
+                     color=_MUTED, va="center")
         axr.set_ylim(0, top_y)
         half, mid = max(len(pairs), 3) / 2, (len(pairs) - 1) / 2   # same box width for 1-3 pairs
         axr.set_xlim(mid - half + 0.1, mid + half - 0.1)
         axr.set_xticks(range(len(pairs)))
-        axr.set_xticklabels([f"Cam {p['a']}–{p['b']}" for p in pairs])
+        if compact:
+            axr.set_xticklabels([f"{p['a']}–{p['b']}" for p in pairs], fontsize=12)
+            axr.set_xlabel("Camera pair")
+        else:
+            axr.set_xticklabels([f"Cam {p['a']}–{p['b']}" for p in pairs])
         axr.set_ylabel("Milliseconds")
         axr.yaxis.grid(True, color="#E6E6E6", lw=1)
         axr.set_axisbelow(True)
@@ -1282,6 +1364,7 @@ def vid_sync(
     show_plots: bool = True,
     correct_timestamps: bool = True,
     verbose: bool = True,
+    grid_alignment: str = "centre",
 ) -> Tuple[Dict, Dict]:
     """One-call entry point: synchronise videos **and** generate all plots.
 
@@ -1295,7 +1378,7 @@ def vid_sync(
         Path to the trial directory.
     target_fps : float
         Desired output FPS (default 30).
-    raw_videos_subdir, out_subdir, max_time_diff_ms, progress_callback, correct_timestamps
+    raw_videos_subdir, out_subdir, max_time_diff_ms, progress_callback, correct_timestamps, grid_alignment
         Forwarded to :func:`synchronize_videos_to_ideal_fps`.
     figsize, save_plots, show_plots
         Forwarded to :func:`plot_sync_results`.
@@ -1325,6 +1408,7 @@ def vid_sync(
         progress_callback=progress_callback,
         correct_timestamps=correct_timestamps,
         verbose=verbose,
+        grid_alignment=grid_alignment,
     )
 
     figs = plot_sync_results(
