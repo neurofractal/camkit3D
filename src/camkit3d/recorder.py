@@ -15,6 +15,17 @@ Key features:
   opening/closing the files (slow), then all cameras are switched on 
   or off together, within microseconds of each other. Every frame is 
   timestamped on a steady clock the instant it arrives.
+- Phase-aligned start. The cameras' capture clocks barely drift apart
+  (< 0.1 ms/min), but each one's capture timing is fixed by the moment it is
+  opened. ``connect_cameras()`` (``start_mode="sequential"``, the default)
+  opens each camera at the instant that puts its captures in step with the
+  first camera: worst camera pair typically 4-10 ms across 5 cameras (in
+  dejittered capture time), instead of ~16-29 ms. Connecting takes ~10.5 s,
+  or ~15.5 s when a camera is restarted. ``start_mode="sequential_classic"``
+  keeps the original start (~6 s). Start delays are learned at every
+  phase-aligned connect. For a camera set or order with nothing learned yet,
+  the recorder falls back to the classic start; learn the delays with
+  ``scripts/learn_camera_delays.py`` (8 connects, ~2 min).
 - Hardware triggers. Optional DataPixx digital triggers are sent the moment
   recording starts and stops, giving a shared t = 0 with external recordings.
   The send times are logged on the same clock as the frames.
@@ -64,6 +75,7 @@ import threading
 import queue
 import time
 import json
+import collections
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
@@ -169,6 +181,206 @@ def _dpx_close():
     logger.info("DataPixx connection closed")
 
 
+# ---------------------------------------------------------------------------
+# Phase-aligned start helpers
+# ---------------------------------------------------------------------------
+#
+# Two clocks are involved (measured on 5 x EMEET C960, macOS):
+#
+# - Capture: each camera takes a picture every 33.895 ms (29.50 Hz), whatever
+#   frame rate is requested. Verified against a millisecond clock filmed on
+#   screen: what a frame shows matches its dejittered time in sync.py.
+# - Hand-over: finished pictures are sent to the computer only on a fixed
+#   33.0 ms USB tick, so each waits 0-33 ms; that wait is what sync.py's
+#   dejittering removes (and the regular gap every ~1.25 s).
+#
+# Capture clocks of cameras on one computer drift apart by < 0.1 ms/min, so
+# the gap between two cameras' capture times is effectively fixed when each
+# stream starts. It is decided by the moment ``cv2.VideoCapture()`` is called:
+# pictures are taken at ``t_open + L (mod period)``, where ``L`` (the "start
+# latency") is reproducible for a given camera and open order to about
+# +-2 ms (one of the two cameras sharing a USB bus is less steady, +-4 ms).
+# It changes with the open order, by up to half a frame. The
+# phase-aligned start measures the reference camera's capture phase, then
+# opens every other camera at the instant that puts its captures in step with
+# the reference. Each camera's ``L`` is learned from past starts (per open
+# order, and separately for restarts) and kept in a small cache file, so the
+# alignment improves after the first session. If 3 starts in a row land well
+# away from the learned value (> 6 ms, agreeing), the setup has changed and
+# the old history is dropped (see ``_add_start``).
+#
+# Capture phase is read from arrival times: within each ~1.25 s cycle of the
+# hand-over wait, one frame waits almost nothing, so the earliest-arriving
+# frame (after removing k x period) marks the capture phase to within ~1 ms.
+
+DEFAULT_FRAME_PERIOD_S = 0.0338953  # capture period (29.50 Hz), measured over 10 min
+DEFAULT_START_LATENCY_S = 0.022     # typical capture L before any learning
+DEFAULT_RESTART_LATENCY_S = 0.001   # typical L when reopening while others stream
+_LATENCY_HISTORY = 30               # starts kept per camera in the cache
+_PHASE_WINDOW_S = 1.5               # > one ~1.25 s hand-over cycle
+DEFAULT_LATENCY_CACHE = Path.home() / ".camkit3d" / "camera_capture_latency.json"
+
+
+def _wait_until(t: float) -> None:
+    """Sleep until ``time.perf_counter() >= t`` (sub-ms; spins the last 2 ms)."""
+    while True:
+        d = t - time.perf_counter()
+        if d <= 0:
+            return
+        if d > 0.003:
+            time.sleep(d - 0.002)
+
+
+def _wrap(x: float, period: float) -> float:
+    """Wrap a time difference into [-period/2, period/2)."""
+    return (x + period / 2) % period - period / 2
+
+
+def _capture_phase(ts, period: float) -> Optional[float]:
+    """Capture phase (s, in [0, period)) from arrival times ``ts`` covering at
+    least one hand-over cycle (~1.25 s): the earliest arrival after removing
+    k x period, i.e. the frame that waited least. A dropped frame only shifts
+    later values by one period, which the modulo absorbs; late deliveries
+    (busy computer) only raise values, so they do not move the minimum."""
+    ts = np.asarray(ts, dtype=np.float64)
+    if ts.size < 20:
+        return None
+    r = ts - np.arange(ts.size) * period
+    return float(np.min(r) % period)
+
+
+def _robust_phase(ts, period: float) -> Optional[float]:
+    """Frame phase (s, in [0, period)) of timestamps ``ts``: circular mean,
+    then refined by the median residual, so frames delivered late by a busy
+    computer do not pull the estimate."""
+    ts = np.asarray(ts, dtype=np.float64)
+    if ts.size < 3:
+        return None
+    ang = 2 * np.pi * (ts % period) / period
+    ph = (np.angle(np.mean(np.exp(1j * ang))) / (2 * np.pi) * period) % period
+    for _ in range(2):
+        r = (ts - ph + period / 2) % period - period / 2
+        ph = (ph + np.median(r)) % period
+    return float(ph)
+
+
+def _prefix_key(opened_before) -> str:
+    """Cache context for a camera opened straight after ``opened_before``
+    (camera ids, in open order). A camera's start latency depends on what was
+    opened before it, so camera sets that share the leading cameras (e.g.
+    [0,1,2,3] and [0,1,2,3,4]) share what was learned."""
+    return "prefix=" + ",".join(str(c) for c in opened_before)
+
+
+def _load_latency_cache(path: Path) -> dict:
+    data = {"cameras": {}}
+    try:
+        with open(path) as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            data = loaded
+    except Exception:
+        pass
+    data.setdefault("cameras", {})
+    ctx = data.setdefault("contexts", {})
+    # Older caches keyed latencies by the full open order: move them to
+    # per-prefix keys.
+    for key in [k for k in ctx if k.startswith("order=")]:
+        order = key[len("order="):].split(",")
+        for i, cid in enumerate(order):
+            obs = ctx[key].get(cid)
+            if obs and i > 0:
+                dst = ctx.setdefault(_prefix_key(order[:i]), {}).setdefault(cid, [])
+                dst[:0] = obs
+                del dst[:-_LATENCY_HISTORY]
+        del ctx[key]
+    return data
+
+
+def _save_latency_cache(path: Path, data: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(data, f, indent=2)
+    except Exception as e:
+        logger.warning(f"Could not save camera start-latency cache {path}: {e}")
+
+
+_MIN_LEARNED = 3   # starts needed before a camera's latency counts as learned
+_CHANGE_MS = 6.0   # a start this far from the learned latency is "off"
+_CHANGE_RUN = 3    # this many off starts in a row, agreeing, = the setup changed
+
+
+def _add_start(obs: list, value: float, period: float, detect: bool = True) -> bool:
+    """Append one observed start latency (s) to ``obs`` (kept to the last
+    ``_LATENCY_HISTORY``). If the last ``_CHANGE_RUN`` starts, this one
+    included, all land more than ``_CHANGE_MS`` from what was learned before
+    them, on the same side and within ``2 * _CHANGE_MS`` of each other,
+    something changed (e.g. a camera moved port): the older history is
+    dropped so the new latency is used straight away. Returns True then."""
+    obs.append(float(value % period))
+    del obs[:-_LATENCY_HISTORY]
+    k = _CHANGE_RUN
+    if not detect or len(obs) < k + _MIN_LEARNED:
+        return False
+    before = _latency_estimate(obs[:-k], period)
+    d = (np.asarray(obs[-k:]) - before + period / 2) % period - period / 2
+    lim = _CHANGE_MS / 1e3
+    if np.all(np.abs(d) > lim) and (np.all(d > 0) or np.all(d < 0)) and np.ptp(d) < 2 * lim:
+        del obs[:-k]
+        return True
+    return False
+
+
+def learned_start_latencies(camera_ids, latency_cache=None) -> Dict[int, Optional[dict]]:
+    """What the phase-aligned start has learned for this camera order.
+
+    Returns ``{camera_id: info}`` for every camera after the first (the
+    reference, which needs no latency). ``info`` is ``None`` when nothing is
+    learned yet, else a dict with ``latency_ms`` (learned start latency),
+    ``n`` (starts recorded), ``sd_ms`` (circular SD of those starts),
+    ``observations_ms`` and ``learned`` (``n >= 3``).
+    """
+    cache = _load_latency_cache(Path(latency_cache) if latency_cache else DEFAULT_LATENCY_CACHE)
+    P = float(cache.get("period_s", DEFAULT_FRAME_PERIOD_S))
+    ids = list(camera_ids)
+    out: Dict[int, Optional[dict]] = {}
+    for i, cid in enumerate(ids[1:], start=1):
+        obs = cache["contexts"].get(_prefix_key(ids[:i]), {}).get(str(cid), [])
+        if not obs:
+            out[cid] = None
+            continue
+        L = _latency_estimate(obs, P)
+        r = (np.asarray(obs) - L + P / 2) % P - P / 2
+        out[cid] = {"latency_ms": L * 1e3, "n": len(obs), "sd_ms": float(np.std(r)) * 1e3,
+                    "observations_ms": [round(o * 1e3, 2) for o in obs],
+                    "learned": len(obs) >= _MIN_LEARNED}
+    return out
+
+
+def forget_start_latencies(camera_ids, latency_cache=None) -> None:
+    """Delete what was learned for this camera order (and its restarts)."""
+    path = Path(latency_cache) if latency_cache else DEFAULT_LATENCY_CACHE
+    cache = _load_latency_cache(path)
+    ids = list(camera_ids)
+    for i, cid in enumerate(ids[1:], start=1):
+        cache["contexts"].get(_prefix_key(ids[:i]), {}).pop(str(cid), None)
+        cache["contexts"].get("restart", {}).pop(str(cid), None)
+    cache["contexts"] = {k: v for k, v in cache["contexts"].items() if v}
+    _save_latency_cache(path, cache)
+
+
+def _latency_estimate(observations, period: float) -> Optional[float]:
+    """Robust circular centre of past start latencies (s)."""
+    if not observations:
+        return None
+    obs = np.asarray(observations[-_LATENCY_HISTORY:], dtype=np.float64)
+    if obs.size < 3:   # too few for the robust estimate: plain circular mean
+        ang = 2 * np.pi * (obs % period) / period
+        return float((np.angle(np.mean(np.exp(1j * ang))) / (2 * np.pi) * period) % period)
+    return _robust_phase(obs, period)
+
+
 class CameraThread(threading.Thread):
     """Thread for capturing frames from a single camera"""
     
@@ -212,10 +424,27 @@ class CameraThread(threading.Thread):
         
         # Camera name
         self.camera_name = None
+
+        # Recent grab() times (perf_counter seconds), kept whether or not we
+        # are recording. Used by the phase-aligned start to measure each
+        # camera's frame phase.
+        self.grab_times = collections.deque(maxlen=600)
+        # perf_counter time (s) at which cv2.VideoCapture() was called
+        self.t_open = None
         
-    def connect(self) -> bool:
-        """Connect to the camera"""
+    def connect(self, at: Optional[float] = None) -> bool:
+        """Connect to the camera.
+
+        Args:
+            at: optional ``time.perf_counter()`` time (s) at which to call
+                ``cv2.VideoCapture()``. The camera's frame phase is set by
+                the moment it is opened, so the phase-aligned start uses this
+                to land each camera in step with the reference camera.
+        """
         try:
+            if at is not None:
+                _wait_until(at)
+            self.t_open = time.perf_counter()
             # Use default backend (MSMF on Windows) - DirectShow has frame drop issues
             self.cap = cv2.VideoCapture(self.camera_id)
             
@@ -519,6 +748,7 @@ class CameraThread(threading.Thread):
                     continue
 
                 timing = (t_grab, t_call, t_retrieve, driver_ms)
+                self.grab_times.append(t_grab / 1e9)
 
                 # If recording, enqueue frame for the writer thread.
                 # The writer thread handles all disk I/O on its own thread,
@@ -612,7 +842,12 @@ class MultiCamRecorder:
                  fps: float = 30,
                  base_output_dir: str = "./recordings",
                  use_datapixx: bool = None,
-                 trigger: int = 1):
+                 trigger: int = 1,
+                 start_mode: str = "sequential",
+                 align_tolerance_ms: float = 6.0,
+                 align_retries: int = 2,
+                 latency_cache: Optional[str] = None,
+                 require_learned: bool = True):
         """
         Initialize MultiCamRecorder
         
@@ -627,6 +862,33 @@ class MultiCamRecorder:
                           If None (default), auto-enables when trigger
                           is passed and pypixxlib is available.
             trigger: DataPixx trigger number (1, 2, 3, etc.)
+            start_mode: how ``connect_cameras()`` starts the cameras.
+                ``"sequential"`` (default): phase-aligned start. Cameras are
+                opened one after another, each at the instant that puts its
+                captures in step with the first camera, then checked; the
+                worst camera pair is typically 4-10 ms apart in capture time
+                (~10.5 s to connect, ~15.5 s if a camera is restarted).
+                ``"sequential_classic"``: the original start (open one after
+                another with a 0.2 s pause), which leaves cameras ~16-29 ms
+                apart.
+            align_tolerance_ms: in ``"sequential"`` mode, a camera further
+                than this from the group's median phase is restarted (up to
+                ``align_retries`` rounds, ~5 s each).
+            align_retries: maximum restart rounds for out-of-step cameras.
+            latency_cache: JSON file in which each camera's learned start
+                latency is kept between sessions, per open order (default
+                ``~/.camkit3d/camera_capture_latency.json``). Keep
+                ``camera_ids`` in the same order between sessions: the start
+                latency depends on what was opened before. A camera set that
+                keeps the same leading cameras (e.g. [0, 1, 2, 3] after
+                [0, 1, 2, 3, 4]) reuses what was learned.
+            require_learned: in ``"sequential"`` mode, if any camera has no
+                learned start latency for this camera order (fewer than 3
+                past starts), connect with ``"sequential_classic"`` instead
+                and log a warning. Learn them with
+                ``scripts/learn_camera_delays.py``, or pass ``False`` to run
+                the phase-aligned start anyway; every phase-aligned connect
+                adds to what is learned.
         """
         self.camera_ids = camera_ids or [0]
         self.width = width
@@ -634,6 +896,15 @@ class MultiCamRecorder:
         self.fps = fps
         self.base_output_dir = Path(base_output_dir)
         self.trigger = trigger
+        if start_mode not in ("sequential", "sequential_classic"):
+            raise ValueError("start_mode must be 'sequential' or 'sequential_classic'")
+        self.start_mode = start_mode
+        self.align_tolerance_ms = float(align_tolerance_ms)
+        self.align_retries = int(align_retries)
+        self.latency_cache = Path(latency_cache) if latency_cache else DEFAULT_LATENCY_CACHE
+        self.require_learned = bool(require_learned)
+        # Result of the last phase-aligned start (saved with each recording)
+        self.start_alignment: Optional[dict] = None
         
         # Auto-detect: if use_datapixx not explicitly set, enable when
         # pypixxlib is available (user passing trigger= implies intent)
@@ -659,11 +930,76 @@ class MultiCamRecorder:
     
     def connect_cameras(self) -> Dict[int, bool]:
         """
-        Connect to all cameras
+        Connect to all cameras, using ``self.start_mode``
+        (``"sequential"`` = phase-aligned, ``"sequential_classic"`` = original).
         
         Returns:
             Dictionary of camera_id -> connection success
         """
+        fallback = None
+        if self.start_mode == "sequential" and len(self.camera_ids) > 1 and self.require_learned:
+            info = learned_start_latencies(self.camera_ids, self.latency_cache)
+            unlearned = [c for c, v in info.items() if not (v and v["learned"])]
+            if unlearned:
+                fallback = {"requested_start_mode": "sequential", "unlearned_cameras": unlearned}
+                logger.warning(
+                    f"No learned start latency for camera(s) {unlearned} with camera order "
+                    f"{list(self.camera_ids)}: using start_mode='sequential_classic'. "
+                    "Run scripts/learn_camera_delays.py to learn them.")
+        if self.start_mode == "sequential" and fallback is None:
+            results = self._connect_phase_aligned()
+        else:
+            results = self._connect_classic()
+            if fallback:
+                self.start_alignment.update(fallback)
+        return self._reopen_silent_cameras(results)
+
+    def _reopen_silent_cameras(self, results: Dict[int, bool]) -> Dict[int, bool]:
+        """Reopen (once) any connected camera that has stopped delivering
+        frames. Now and then a webcam opens and then fails every grab; its
+        thread gives up after 10 failures and the camera would be missing
+        from the recording."""
+        def silent(cid):
+            cam = self.cameras.get(cid)
+            if cam is None or not cam.is_alive() or not cam.grab_times:
+                return True
+            return time.perf_counter() - cam.grab_times[-1] > 0.5
+
+        time.sleep(0.3)
+        bad = [c for c, ok in results.items() if ok and silent(c)]
+        if not bad:
+            return results
+        logger.warning(f"Camera(s) {bad} connected but give no frames; reopening")
+        for cid in bad:
+            cam = self.cameras.pop(cid, None)
+            if cam is not None:
+                try:
+                    cam.stop()
+                    cam.join(timeout=3.0)
+                except Exception as e:
+                    logger.warning(f"Error stopping camera {cid}: {e}")
+        time.sleep(1.0)
+        for cid in bad:
+            camera = CameraThread(cid, self.width, self.height, self.fps)
+            results[cid] = bool(camera.connect())
+            if results[cid]:
+                self.cameras[cid] = camera
+                camera.start()
+        time.sleep(1.0)
+        for cid in bad:
+            if results[cid] and silent(cid):
+                results[cid] = False
+            if results[cid]:
+                logger.warning(f"Camera {cid} reopened; its start phase was not aligned")
+            else:
+                logger.error(f"Camera {cid} still gives no frames")
+        if isinstance(self.start_alignment, dict):
+            self.start_alignment["reopened_silent"] = bad
+        return results
+
+    def _connect_classic(self) -> Dict[int, bool]:
+        """Original start: open cameras one after another, 0.2 s apart."""
+        self.start_alignment = {"start_mode": "sequential_classic"}
         results = {}
         
         for cam_id in self.camera_ids:
@@ -684,6 +1020,193 @@ class MultiCamRecorder:
         
         return results
     
+    # ------------------------------------------------------------------
+    # Phase-aligned start (start_mode="sequential")
+    # ------------------------------------------------------------------
+    def _measure_phases(self, cam_ids, settle: float = 1.0,
+                        window: float = _PHASE_WINDOW_S) -> Dict[int, Optional[float]]:
+        """Wait ``settle`` s (opening a camera briefly delays every camera's
+        frame delivery), then measure each camera's capture phase over
+        ``window`` s."""
+        time.sleep(settle)
+        t_a = time.perf_counter()
+        time.sleep(window)
+        t_b = time.perf_counter()
+        out = {}
+        for cid in cam_ids:
+            ts = np.array(self.cameras[cid].grab_times)
+            ts = ts[(ts >= t_a) & (ts < t_b)]
+            out[cid] = _capture_phase(ts, self._period)
+        return out
+
+    def _open_at_phase(self, cam_id: int, target_phase: float, latency: float) -> Optional["CameraThread"]:
+        """Open ``cam_id`` at the next instant t with t + latency == target_phase
+        (mod period), start its capture thread and return it."""
+        P = self._period
+        now = time.perf_counter() + 0.003
+        t = target_phase - latency
+        at = t + np.ceil((now - t) / P) * P
+        camera = CameraThread(cam_id, self.width, self.height, self.fps)
+        if not camera.connect(at=at):
+            return None
+        self.cameras[cam_id] = camera
+        camera.start()
+        return camera
+
+    def _connect_phase_aligned(self) -> Dict[int, bool]:
+        """Phase-aligned start. See the "Phase-aligned start helpers" note
+        near the top of this module for the reasoning."""
+        t_start = time.perf_counter()
+        cache = _load_latency_cache(self.latency_cache)
+        self._period = float(cache.get("period_s", DEFAULT_FRAME_PERIOD_S))
+        P = self._period
+        results: Dict[int, bool] = {}
+
+        # A camera's start latency depends on what was opened before it (it
+        # moves by up to half a frame with the open order), so it is learned
+        # per set of cameras opened before it, and separately for restarts.
+        # Fallback: the camera's history in any context, then the default.
+        def latency_for(cid, context):
+            if context == "restart":
+                # A restart starts much sooner than a first open (~0-3 ms mod a
+                # frame for every camera measured), so a camera that was never
+                # restarted borrows the other cameras' restart latencies.
+                own = cache["contexts"].get("restart", {}).get(str(cid), [])
+                pooled = [o for v in cache["contexts"].get("restart", {}).values() for o in v]
+                for obs in (own, pooled):
+                    L = _latency_estimate(obs, P)
+                    if L is not None:
+                        return L
+                return DEFAULT_RESTART_LATENCY_S
+            for obs in (cache["contexts"].get(context, {}).get(str(cid), []),
+                        cache["cameras"].get(str(cid), [])):
+                L = _latency_estimate(obs, P)
+                if L is not None:
+                    return L
+            return DEFAULT_START_LATENCY_S
+
+        def learn(cid, value, context):
+            obs = cache["contexts"].setdefault(context, {}).setdefault(str(cid), [])
+            if _add_start(obs, value, P):
+                logger.warning(f"Camera {cid}'s start latency has changed (last {_CHANGE_RUN} starts "
+                               f"near {_latency_estimate(obs, P) * 1e3:.1f} ms); relearning from those")
+            _add_start(cache["cameras"].setdefault(str(cid), []), value, P, detect=False)
+
+        # 1) Reference camera: the first one that opens.
+        ref = None
+        for cid in self.camera_ids:
+            logger.info(f"Connecting to camera {cid} (reference)...")
+            camera = CameraThread(cid, self.width, self.height, self.fps)
+            if camera.connect():
+                self.cameras[cid] = camera
+                camera.start()
+                results[cid] = True
+                ref = cid
+                break
+            results[cid] = False
+        if ref is None:
+            logger.error("No camera could be opened")
+            return results
+
+        # 2) Measure the reference capture phase. Capture clocks barely drift
+        #    (< 0.1 ms/min), so this phase holds for the session.
+        target = self._measure_phases([ref], settle=1.0)[ref]
+        if target is None:
+            logger.warning("Reference camera gives no frames; falling back to classic start")
+            target = 0.0
+
+        # 3) Open the others one at a time, each at its scheduled instant.
+        #    (Opening them in parallel makes the start latency unpredictable.)
+        others = [c for c in self.camera_ids if c not in results]
+        opened, context_of = [ref], {}
+        for cid in others:
+            context_of[cid] = _prefix_key(opened)
+            L = latency_for(cid, context_of[cid])
+            logger.info(f"Connecting to camera {cid} (scheduled, start latency {L*1e3:.1f} ms)...")
+            results[cid] = self._open_at_phase(cid, target, L) is not None
+            if results[cid]:
+                opened.append(cid)
+
+        # 4) Check, and learn each camera's start latency for next time.
+        #    Once all cameras stream, the reference camera's frames arrive a
+        #    few ms later than when it streamed alone. The latency is stored
+        #    relative to where the reference ends up, which cancels that shift.
+        live = [c for c in self.camera_ids if results.get(c)]
+        ph = self._measure_phases(live)
+        first_offsets = {}
+        ref_shift = _wrap(ph[ref] - target, P) if ph.get(ref) is not None else 0.0
+        for cid in live:
+            if ph[cid] is None or ph.get(ref) is None:
+                continue
+            first_offsets[cid] = _wrap(ph[cid] - ph[ref], P) * 1e3
+            if cid != ref:
+                learn(cid, ph[cid] - self.cameras[cid].t_open - ref_shift, context_of[cid])
+
+        # 5) Restart any camera clearly out of step with the group (rare once
+        #    latencies are learned), aiming it at the group's median phase.
+        #    The reference camera is restarted too when it is the odd one out
+        #    (e.g. its phase moved while the others opened). At least two
+        #    in-step cameras must stay running to aim at.
+        restarted = []
+        for _ in range(max(0, self.align_retries)):
+            if ph.get(ref) is None:
+                break
+            offs = {c: _wrap(ph[c] - ph[ref], P) for c in live if ph.get(c) is not None}
+            centre = float(np.median(list(offs.values())))
+            bad = [c for c, o in offs.items() if abs(o - centre) * 1e3 > self.align_tolerance_ms]
+            good = [c for c in offs if c not in bad]
+            if not bad or len(good) < 2 or len(bad) >= len(good):   # only ever restart a minority
+                break
+            # an in-step camera to aim at, and to measure the shift against
+            anchor = min(good, key=lambda c: abs(offs[c] - centre))
+            target_now = (ph[anchor] + centre - offs[anchor]) % P
+            logger.info(f"Restarting out-of-step camera(s) {bad}")
+            for cid in bad:
+                try:
+                    self.cameras[cid].stop()
+                    self.cameras[cid].join(timeout=3.0)
+                except Exception as e:
+                    logger.warning(f"Error stopping camera {cid}: {e}")
+                self.cameras.pop(cid, None)
+            time.sleep(1.0)  # a camera reopened straight after release starts unpredictably
+            for cid in bad:
+                if self._open_at_phase(cid, target_now, latency_for(cid, "restart")) is None:
+                    results[cid] = False
+                    live.remove(cid)
+            restarted += bad
+            if ref not in live:          # reference failed to reopen: measure against the anchor
+                ref = anchor
+            anchor_before = ph[anchor]
+            ph = self._measure_phases(live)
+            if ph.get(anchor) is None or ph.get(ref) is None:
+                break
+            shift = _wrap(ph[anchor] - anchor_before, P)
+            for cid in bad:
+                if cid in live and ph.get(cid) is not None:
+                    learn(cid, ph[cid] - self.cameras[cid].t_open - shift, "restart")
+
+        _save_latency_cache(self.latency_cache, cache)
+
+        offsets = {c: _wrap(ph[c] - ph[ref], P) * 1e3 for c in live
+                   if ph.get(c) is not None and ph.get(ref) is not None}
+        spread = (max(offsets.values()) - min(offsets.values())) if offsets else float("nan")
+        elapsed = time.perf_counter() - t_start
+        self.start_alignment = {
+            "start_mode": "sequential",
+            "reference_camera": ref,
+            "frame_period_ms": P * 1e3,
+            "offsets_first_pass_ms": {str(c): round(v, 2) for c, v in first_offsets.items()},
+            "offsets_ms": {str(c): round(v, 2) for c, v in offsets.items()},
+            "spread_ms": round(spread, 2),
+            "restarted": restarted,
+            "connect_time_s": round(elapsed, 2),
+        }
+        logger.info("Phase offsets vs camera %s: %s ms (spread %.1f ms, %d restart(s), %.1f s)",
+                    ref, ", ".join(f"cam{c} {v:+.1f}" for c, v in offsets.items()),
+                    spread, len(restarted), elapsed)
+        logger.info(f"Connected to {len(live)}/{len(self.camera_ids)} cameras")
+        return results
+
     def start_recording(self, trial_name: Optional[str] = None) -> bool:
         """
         Start recording on all cameras
@@ -898,6 +1421,7 @@ class MultiCamRecorder:
                     "timestamp_event": "cv2.VideoCapture.grab() returned",
                     "events": self._timing_events,
                     "datapixx": bool(self.use_datapixx),
+                    "start_alignment": self.start_alignment,
                     "cameras": {
                         str(cid): {**cam.capture_info, "n_queue_full": cam.n_queue_full}
                         for cid, cam in self.cameras.items()
