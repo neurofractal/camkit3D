@@ -6,7 +6,7 @@ The recommended approach is **smooth each camera's 2D pose data → triangulate 
 
 | Filter | When | Purpose | Typical parameters |
 |---|---|---|---|
-| OneEuro | During MediaPipe | Real-time jitter reduction | Built-in (`smooth_landmarks=True`) |
+| OneEuro | During MediaPipe | Real-time jitter reduction | Built-in, always on |
 | Butterworth | After 2D estimation | Remove remaining high-frequency noise | `cutoff_freq=2.0` Hz, `order=4` |
 | Butterworth (3D) | After triangulation | Final polish (optional) | `cutoff_freq=6.0` Hz |
 
