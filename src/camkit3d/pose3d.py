@@ -204,7 +204,8 @@ class Pose3DProjector:
     Parameters
     ----------
     calibration_path : str
-        Path to the TOML calibration file (sections ``cam_*``).
+        Path to the TOML calibration file: ``[cam_N]`` tables (Anipose / older
+        FreeMoCap) or one table per video (newer FreeMoCap).
     keypoints_dir : str
         Directory of ``<camera>_keypoints.npy`` arrays, each of shape
         (n_frames, n_keypoints, 3) holding (x, y, confidence).
@@ -342,16 +343,29 @@ class Pose3DProjector:
         return self._DEFAULT_SKELETON
 
     def _load_calibration(self) -> Dict[str, CameraCalibration]:
-        """Parse the TOML calibration into ``CameraCalibration`` objects."""
+        """Parse the TOML calibration into ``CameraCalibration`` objects.
+
+        Two layouts are accepted: Anipose / older FreeMoCap, with one
+        ``[cam_N]`` table per camera, and newer FreeMoCap, with one table per
+        video (``["camera_0_synchronized.mp4"]``). A table counts as a camera
+        if it holds the intrinsics and extrinsics, whatever it is called. A
+        video extension on ``name`` is dropped so the name matches the
+        ``<camera>_keypoints.npy`` files.
+        """
         with open(self.calibration_path, "r") as fh:
             calib = _toml_load(fh)
 
         cameras = {}
         for key, value in calib.items():
-            if not key.startswith("cam_"):
+            if not (isinstance(value, dict) and all(k in value for k in _CALIB_CAMERA_KEYS)):
                 continue
-            cameras[value["name"]] = CameraCalibration(
-                name=value["name"],
+            name = _calibration_camera_name(value.get("name", key))
+            if name in cameras:
+                raise ValueError(
+                    f"{self.calibration_path} lists camera {name!r} more than once."
+                )
+            cameras[name] = CameraCalibration(
+                name=name,
                 size=tuple(value["size"]),
                 matrix=value["matrix"],
                 distortions=value["distortions"],
@@ -873,6 +887,17 @@ class Pose3DProjector:
         with open(output_path, "w") as fh:
             fh.write(str(metrics))
         logger.info("Saved metrics to %s", output_path)
+
+
+_CALIB_CAMERA_KEYS = ("size", "matrix", "distortions", "rotation", "translation")
+_VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".m4v", ".webm"}
+
+
+def _calibration_camera_name(name) -> str:
+    """Camera name as the keypoint files use it: ``camera_0_synchronized.mp4`` -> ``camera_0_synchronized``."""
+    name = str(name)
+    path = Path(name)
+    return path.stem if path.suffix.lower() in _VIDEO_EXTENSIONS else name
 
 
 def _toml_load(fh):

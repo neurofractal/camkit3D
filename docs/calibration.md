@@ -29,7 +29,10 @@ For detailed instructions see: [https://docs.freemocap.org/documentation/multi-c
 
 CamKit3D expects a TOML calibration file with intrinsic and extrinsic parameters for each camera. This format is compatible with Anipose and FreeMoCap calibration workflows.
 
-The file contains one `[cam_N]` table per camera plus a `[metadata]` table:
+The file contains one table per camera plus a `[metadata]` table. Two layouts are accepted:
+
+- **Anipose / older FreeMoCap:** tables named `[cam_0]`, `[cam_1]`, …
+- **Newer FreeMoCap:** tables named after the video, e.g. `["camera_0_synchronized.mp4"]`
 
 **Per-camera fields**
 
