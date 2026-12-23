@@ -282,32 +282,43 @@ def get_optimal_camera_angles(orientation_info):
 # ALIGNMENT
 # ============================================================================
 
+# The shoulders -> ears direction leans forward of the trunk's up axis, as the
+# head sits in front of the shoulders. When the hips are missing, "up" is that
+# direction rotated back by this angle about the shoulder line.
+EAR_UP_CORRECTION_DEG = 30.0
+
 def detect_person_orientation(points_3d, frame_range=None, skeleton=None,
                               min_valid_frames=10):
     """
     Detect which way is "up" and which direction the person is facing.
 
     Up is the hips -> shoulders (trunk) axis, so for a leaning or seated
-    person it follows the trunk rather than gravity.
+    person it follows the trunk rather than gravity. If too few frames have
+    both hips (e.g. the lower body was removed or filtered out), up falls back
+    to the shoulders -> ears direction, rotated back about the shoulder line by
+    ``EAR_UP_CORRECTION_DEG`` because the head sits forward of the shoulders.
+    That fallback is an estimate: expect a few degrees of error, more for an
+    unusual head posture. ``up_method`` in the result says which was used.
 
     Parameters
     ----------
     points_3d : np.ndarray - (n_frames, n_keypoints, 3)
     frame_range : tuple, optional - (start, end) slice. Default: middle half.
     skeleton : str or PoseDefinition, optional
-        Skeleton providing the anatomy anchors (nose, shoulders, hips,
-        ankles). Defaults to the module skeleton. Raises if the skeleton
-        lacks the required anchors.
+        Skeleton providing the anatomy anchors (nose, shoulders, ankles, and
+        hips and/or ears for up). Defaults to the module skeleton. Raises if
+        the skeleton lacks the required anchors.
     min_valid_frames : int
         Minimum number of sampled frames with both hips + both shoulders
-        (for up) and nose + both shoulders (for forward). Raises ValueError
-        below this rather than silently falling back to a default axis.
+        (for up; else nose + both ears + both shoulders for the fallback) and
+        nose + both shoulders (for forward). Raises ValueError below this
+        rather than silently falling back to a default axis.
 
     Returns
     -------
     dict with keys: up_vector, forward_vector, right_vector,
          rotation_matrix, ground_plane_z, up_axis, forward_axis,
-         n_frames_used
+         n_frames_used, up_method ("hips_to_shoulders" or "shoulders_to_ears")
 
     `rotation_matrix` has the body axes as columns (body -> world); the
     matrix returned by align_pose_to_standard_frame is its transpose.
@@ -315,16 +326,19 @@ def detect_person_orientation(points_3d, frame_range=None, skeleton=None,
     """
     skel = _resolve(skeleton)
     required = ("nose", "left_shoulder", "right_shoulder",
-                "left_hip", "right_hip", "left_ankle", "right_ankle")
-    if not skel.has_anchors(*required):
+                "left_ankle", "right_ankle")
+    has_hips = skel.has_anchors("left_hip", "right_hip")
+    has_ears = skel.has_anchors("left_ear", "right_ear")
+    if not skel.has_anchors(*required) or not (has_hips or has_ears):
         missing = [r for r in required if r not in skel.anatomy]
+        if not (has_hips or has_ears):
+            missing.append("left_hip/right_hip or left_ear/right_ear")
         raise KeyError(
             f"detect_person_orientation requires anatomy anchors {missing} "
             f"which skeleton '{skel.skeleton_id}' does not define."
         )
     NOSE = skel.anchor("nose")
     L_SH, R_SH = skel.anchor("left_shoulder"), skel.anchor("right_shoulder")
-    L_HIP, R_HIP = skel.anchor("left_hip"), skel.anchor("right_hip")
     L_ANK, R_ANK = skel.anchor("left_ankle"), skel.anchor("right_ankle")
 
     if frame_range is None:
@@ -340,31 +354,70 @@ def detect_person_orientation(points_3d, frame_range=None, skeleton=None,
 
     # --- UP (hips -> shoulders) ---
     up_vecs = []
-    for f in sample:
-        pts = [f[L_HIP], f[R_HIP], f[L_SH], f[R_SH]]
-        if any(np.any(np.isnan(p)) for p in pts):
-            continue
-        mid_hip = (f[L_HIP] + f[R_HIP]) / 2
-        mid_sh = (f[L_SH] + f[R_SH]) / 2
-        v = mid_sh - mid_hip
-        n_ = np.linalg.norm(v)
-        if n_ > 0:
-            up_vecs.append(v / n_)
+    if has_hips:
+        L_HIP, R_HIP = skel.anchor("left_hip"), skel.anchor("right_hip")
+        for f in sample:
+            pts = [f[L_HIP], f[R_HIP], f[L_SH], f[R_SH]]
+            if any(np.any(np.isnan(p)) for p in pts):
+                continue
+            mid_hip = (f[L_HIP] + f[R_HIP]) / 2
+            mid_sh = (f[L_SH] + f[R_SH]) / 2
+            v = mid_sh - mid_hip
+            n_ = np.linalg.norm(v)
+            if n_ > 0:
+                up_vecs.append(v / n_)
+    n_hip_frames = len(up_vecs)
+    up_method = "hips_to_shoulders"
 
-    # Too few usable frames: fail loudly. A default axis here would silently
-    # produce a nonsense alignment for every downstream view.
+    # --- UP fallback (shoulders -> ears, rotated back) ---
+    # The shoulders -> ears direction, made perpendicular to the shoulder
+    # line, leans forward of the trunk axis by about EAR_UP_CORRECTION_DEG.
+    # Rotate it back by that angle within the plane it shares with forward.
+    if n_hip_frames < min_valid_frames and has_ears:
+        L_EAR, R_EAR = skel.anchor("left_ear"), skel.anchor("right_ear")
+        theta = np.radians(EAR_UP_CORRECTION_DEG)
+        up_vecs = []
+        for f in sample:
+            pts = [f[L_EAR], f[R_EAR], f[L_SH], f[R_SH], f[NOSE]]
+            if any(np.any(np.isnan(p)) for p in pts):
+                continue
+            sh_vec = f[L_SH] - f[R_SH]
+            sh_len = np.linalg.norm(sh_vec)
+            if sh_len == 0:
+                continue
+            sh_u = sh_vec / sh_len
+            mid_sh = (f[L_SH] + f[R_SH]) / 2
+            ear_dir = (f[L_EAR] + f[R_EAR]) / 2 - mid_sh
+            ear_dir -= np.dot(ear_dir, sh_u) * sh_u
+            n_ = np.linalg.norm(ear_dir)
+            if n_ == 0:
+                continue
+            ear_dir /= n_
+            fwd = np.cross(sh_u, ear_dir)              # forward, perpendicular to ear_dir
+            if np.dot(fwd, f[NOSE] - mid_sh) < 0:
+                fwd = -fwd
+            up_vecs.append(np.cos(theta) * ear_dir - np.sin(theta) * fwd)
+        up_method = "shoulders_to_ears"
+
+    # Too few usable frames: tell the user about the failure.
     if len(up_vecs) < min_valid_frames:
+        fallback = (f"; {len(up_vecs)} have the nose, both ears and both shoulders "
+                    f"for the fallback" if has_ears else "")
         raise ValueError(
-            f"Only {len(up_vecs)} of {len(sample)} sampled frames "
-            f"({start}-{end}) have both hips and both shoulders "
+            f"Only {n_hip_frames} of {len(sample)} sampled frames "
+            f"({start}-{end}) have both hips and both shoulders{fallback} "
             f"(need {min_valid_frames}). Try frame_range=(0, n_frames), "
             f"run interpolate_nans first, loosen the reprojection NaN filter, "
             f"or pass an orientation dict explicitly."
         )
     up_vector = np.mean(up_vecs, axis=0)
     up_vector /= np.linalg.norm(up_vector)
+    if up_method == "shoulders_to_ears":
+        print(f"\n⚠ Only {n_hip_frames} sampled frames have both hips and both shoulders: "
+              f"estimating UP from shoulders -> ears, rotated back "
+              f"{EAR_UP_CORRECTION_DEG:g} deg (approximate)")
     print(f"\n✓ UP direction detected: [{up_vector[0]:.3f}, {up_vector[1]:.3f}, {up_vector[2]:.3f}]"
-          f"  ({len(up_vecs)} frames)")
+          f"  ({len(up_vecs)} frames, {up_method.replace('_', ' ')})")
     print(f"  Dominant axis: {'X' if abs(up_vector[0]) > 0.7 else 'Y' if abs(up_vector[1]) > 0.7 else 'Z'}")
 
     # --- FORWARD (cross of shoulder line x up, toward nose) ---
@@ -423,6 +476,7 @@ def detect_person_orientation(points_3d, frame_range=None, skeleton=None,
         "up_axis": int(np.argmax(np.abs(up_vector))),
         "forward_axis": int(np.argmax(np.abs(forward_vector))),
         "n_frames_used": len(up_vecs),
+        "up_method": up_method,
     }
 
 
@@ -937,7 +991,9 @@ def plot_aligned_skeleton(
     Parameters
     ----------
     points_3d_aligned : np.ndarray - (n_frames, n_keypoints, 3), already aligned
-    frame_idx : int, optional - default middle frame
+    frame_idx : int, optional - default: the frame nearest the middle with the
+        most valid keypoints (the middle frame itself may be a NaN gap, and
+        some landmarks, such as the legs, may be missing throughout)
     output_path : str or Path, optional
     elev, azim : float - viewing angles (default: front view)
     title_suffix : str
@@ -946,15 +1002,23 @@ def plot_aligned_skeleton(
     -------
     matplotlib.figure.Figure
     """
+    n_valid = (~np.isnan(points_3d_aligned).any(axis=2)).sum(axis=1)
+    if not n_valid.any():
+        raise ValueError("No valid keypoints in any frame")
+    middle = points_3d_aligned.shape[0] // 2
     if frame_idx is None:
-        frame_idx = points_3d_aligned.shape[0] // 2
+        best = np.flatnonzero(n_valid == n_valid.max())
+        frame_idx = int(best[np.argmin(np.abs(best - middle))])
     frame = points_3d_aligned[frame_idx]
     skel = _resolve(skeleton)
 
     valid_mask = ~np.isnan(frame).any(axis=1)
     valid_pts = frame[valid_mask]
     if len(valid_pts) == 0:
-        raise ValueError(f"No valid keypoints in frame {frame_idx}")
+        usable = np.flatnonzero(n_valid > 0)
+        nearest = int(usable[np.argmin(np.abs(usable - frame_idx))])
+        raise ValueError(f"No valid keypoints in frame {frame_idx}; "
+                         f"the nearest frame with any is {nearest}")
 
     mins = valid_pts.min(axis=0)
     maxs = valid_pts.max(axis=0)
@@ -965,12 +1029,14 @@ def plot_aligned_skeleton(
     ax = fig.add_subplot(111, projection="3d")
 
     # Skeleton
+    drawn_groups = set()
     for c in skel.connections:
         sp, ep = frame[c.start], frame[c.end]
         if not (np.any(np.isnan(sp)) or np.any(np.isnan(ep))):
             color = skel.groups[c.group].color if c.group in skel.groups else "#888888"
             ax.plot3D([sp[0], ep[0]], [sp[1], ep[1]], [sp[2], ep[2]],
                       color=color, linewidth=3, alpha=0.8)
+            drawn_groups.add(c.group)
 
     # Keypoints
     ax.scatter(valid_pts[:, 0], valid_pts[:, 1], valid_pts[:, 2],
@@ -1014,11 +1080,13 @@ def plot_aligned_skeleton(
     ax.view_init(elev=elev, azim=azim)
     ax.grid(True, alpha=0.3)
 
+    # Legend: only the groups drawn in this frame (e.g. no legs if they are missing)
     legend_elements = [
         Patch(facecolor=g.color, label=name.replace("_", " ").title())
-        for name, g in skel.groups.items()
+        for name, g in skel.groups.items() if name in drawn_groups
     ]
-    ax.legend(handles=legend_elements, loc="upper left", fontsize=9)
+    if legend_elements:
+        ax.legend(handles=legend_elements, loc="upper left", fontsize=9)
     plt.tight_layout()
 
     if output_path is not None:
