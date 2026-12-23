@@ -130,6 +130,8 @@ connections:
 # computing body orientation (up / forward) and the body centre.
 anatomy:
   nose: 0
+  left_ear: 7      # used for "up" when the hips are missing
+  right_ear: 8
   left_shoulder: 11
   right_shoulder: 12
   left_hip: 23
