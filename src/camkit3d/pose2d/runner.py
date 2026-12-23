@@ -6,6 +6,9 @@ License: GNU General Public License v3, 2026
 
 from __future__ import annotations
 
+import os
+import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -48,8 +51,50 @@ class PoseEstimationMetrics:
         )
 
 
+@contextmanager
+def native_stderr_to(log_path: Optional[str]):
+    """Send what compiled libraries write to stderr to *log_path* for the duration.
+
+    MediaPipe and LiteRT log from C++ straight to file descriptor 2, which Python's
+    logging can't silence. Parallel workers share that descriptor, so their lines
+    come out interleaved in the terminal and in notebooks. This points descriptor 2
+    at a log file instead and restores it afterwards. In a terminal, anything Python
+    writes to stderr meanwhile goes to the file too; a notebook shows Python's own
+    output as usual. With ``log_path=None`` nothing changes.
+    """
+    if log_path is None:
+        yield
+        return
+    sys.stderr.flush()
+    saved = os.dup(2)
+    try:
+        with open(log_path, "wb") as log:
+            os.dup2(log.fileno(), 2)
+        yield
+    finally:
+        sys.stderr.flush()
+        os.dup2(saved, 2)
+        os.close(saved)
+
+
 # Lives at module level so it can be pickled by multiprocessing.
-def process_video_worker(
+def process_video_worker(native_log_dir: Optional[str] = None, **kwargs
+                         ) -> Tuple[str, np.ndarray, PoseEstimationMetrics]:
+    """Run :func:`_process_video`, with the backend's native logging in a file.
+
+    *native_log_dir*, if given, receives ``<camera>_<backend>.log`` holding what the
+    backend's compiled code printed; see :func:`native_stderr_to`. The other
+    arguments, all by keyword, are those of :func:`_process_video`.
+    """
+    log_path = None
+    if native_log_dir is not None:
+        camera_name = Path(kwargs["video_path"]).stem
+        log_path = str(Path(native_log_dir) / f"{camera_name}_{kwargs['backend_name']}.log")
+    with native_stderr_to(log_path):
+        return _process_video(**kwargs)
+
+
+def _process_video(
     video_path: str,
     labeled_videos_dir: str,
     data_2d_dir: str,

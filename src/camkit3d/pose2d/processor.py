@@ -201,6 +201,7 @@ class PoseProcessor:
         self.qc_dir = self.output_dir / "qc"
         self.qc_dir.mkdir(exist_ok=True)
         self.labeled_videos_dir = self.qc_dir / "labeled_videos"  # created when needed
+        self.logs_dir = self.qc_dir / "logs"   # backend's native logging, one file per camera
         
         # Parallelism settings
         self.max_workers = max_workers
@@ -227,6 +228,7 @@ class PoseProcessor:
     def _prepare_output(self, save_labeled_videos: bool) -> None:
         """Freeze the skeleton and create the folders the workers write to."""
         freeze_skeleton(self._backend.skeleton_id, self.output_dir)
+        self.logs_dir.mkdir(exist_ok=True)
         if save_labeled_videos:
             self.labeled_videos_dir.mkdir(exist_ok=True)
 
@@ -242,6 +244,7 @@ class PoseProcessor:
             backend_name=self.backend,
             backend_settings=self.backend_settings,
             overlay_style=self.overlay_style,
+            native_log_dir=str(self.logs_dir),
         )
 
     def get_video_files(self) -> List[Path]:
@@ -417,6 +420,8 @@ class PoseProcessor:
                         
                         # Close the progress bar for this camera
                         if camera_name in progress_bars:
+                            # Workers report every 10 frames: fill in the rest
+                            progress_bars[camera_name].n = progress_bars[camera_name].total
                             progress_bars[camera_name].set_postfix_str(
                                 f"✓ {metrics.detection_rate:.1%} detection"
                             )
