@@ -42,12 +42,14 @@ Author: Dr. Robert Seymour, OHBA, University of Oxford
 License: GNU General Public License v3, 2026
 """
 
+import builtins
 import contextlib
 import math
 import warnings
 import numpy as np
 import matplotlib
-matplotlib.use("Agg")  # non-interactive backend - safe for scripts & notebooks
+if not hasattr(builtins, "__IPYTHON__"):  # notebooks keep their own backend
+    matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
 from matplotlib.animation import FuncAnimation, FFMpegWriter

@@ -36,10 +36,11 @@ classifiers = [
 
 dependencies = [
     "numpy>=1.23",
-    "opencv-python>=4.7",
+    "opencv-contrib-python>=4.7",
     "matplotlib>=3.6",
+    "PySide6-Essentials>=6.5",
     "scipy>=1.10",
-    "mediapipe>=0.10",
+    "mediapipe==1.4.0",
     "tqdm>=4.60",
     "pyyaml>=6.0",
     # TOML parsing fallback for Python < 3.11 (stdlib tomllib is used on 3.11+)
@@ -54,6 +55,7 @@ camkit3d-camera-check = "camkit3d.camera_check:main"
 # DataPixx hardware trigger support (VPixx pypixxlib; not on PyPI - install from VPixx)
 datapixx = ["pypixxlib"]
 dev = [
+    "ipykernel>=6.0",
     "pytest>=7.0",
     "pytest-cov",
     "ruff",
