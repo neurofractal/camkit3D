@@ -20,9 +20,24 @@ points_3d = np.load("pose3d/mediapipe-pose/pose_3d.npy")
 pose = skeletons.load()  # mediapipe_pose by default
 ```
 
+## Module layout
+
+Every function is imported from `camkit3d.analysis`. The code is split by what it does:
+
+| Module | Functions | Needs |
+|---|---|---|
+| `orientation.py` | `detect_person_orientation`, `align_pose_to_standard_frame`, `get_optimal_camera_angles` | numpy |
+| `interpolation.py` | `interpolate_nans` | numpy, scipy |
+| `plotting.py` | `plot_reprojection_errors`, `visualize_orientation`, `plot_aligned_skeleton` | matplotlib |
+| `animation.py` | `animate_3d_pose`, `animate_3d_pose_multiangle` | matplotlib, FFmpeg |
+| `interactive.py` | `interactive_pose_viewer` | matplotlib (Tk or Qt) |
+| `_common.py` | `set_skeleton` (the default skeleton for every function) | |
+
+The plotting functions are loaded on first use, so a script that only aligns or fills gaps doesn't import matplotlib. Outside a notebook, the first plotting import selects matplotlib's non-interactive `Agg` backend; `interactive_pose_viewer` switches to an interactive one. From the terminal, `python -m camkit3d.analysis pose_3d.npy` aligns a file and saves a front and a diagonal skeleton plot.
+
 ## Detect, align and plot orientation
 
-`detect_person_orientation(points_3d)` derives a body-centred coordinate frame from the pose landmarks, so a recording can be re-expressed in upright, person-facing, floor-referenced coordinates independent of camera placement. **Up** runs from the hip midpoint to the shoulder midpoint (torso long axis), **forward** points out of the chest toward the nose, and **right** is the orthogonal third axis. If too few frames have both hips (for example the lower body was removed or filtered out), up is instead estimated from the shoulder midpoint to the ear midpoint, rotated back by a fixed 30° (`EAR_UP_CORRECTION_DEG`) because the head sits forward of the shoulders. This is approximate, and the returned `up_method` says which was used. The floor is estimated as the 5th percentile of ankle heights projected onto the up-axis. The function returns the three orthogonal axes, a `rotation_matrix` mapping world to anatomical frame, and `ground_plane_z`. Estimates are averaged across sampled frames for robustness.
+`detect_person_orientation(points_3d)` derives a body-centred coordinate frame from the pose landmarks, so a recording can be re-expressed in upright, person-facing, floor-referenced coordinates independent of camera placement. **Up** runs from the hip midpoint to the shoulder midpoint (torso long axis), **forward** points out of the chest toward the nose, and **right** is the orthogonal third axis. If too few frames have both hips (for example the lower body was removed or filtered out), up is instead estimated from the shoulder midpoint to the ear midpoint, rotated back by a fixed 30° (`EAR_UP_CORRECTION_DEG`) because the head sits forward of the shoulders. This is approximate. The floor is estimated as the 5th percentile of ankle heights projected onto the up-axis. The function returns the three orthogonal axes, a `rotation_matrix` mapping world to anatomical frame, and `ground_plane_z`. Estimates are averaged across sampled frames for robustness.
 
 ```python
 orientation = detect_person_orientation(points_3d, skeleton="mediapipe_pose")

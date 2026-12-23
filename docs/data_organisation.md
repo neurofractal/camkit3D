@@ -184,7 +184,7 @@ by default (e.g. `camera_1_synchronized`).
 
 ---
 
-## Stage 5 — Analysis & visualisation (`analysis.py`, `quick_view.py`)
+## Stage 5 — Analysis & visualisation (`analysis/`, `quick_view.py`)
 
 This stage reads `pose_3d.npy` and produces cleaned/aligned arrays, static
 plots, animations, and interactive viewers. Gap-filling (`interpolate_nans`) and
